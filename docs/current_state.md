@@ -6,7 +6,51 @@
 > Git、源码和构建产物；结束任务前更新。长期规则见 `AGENTS.md`，ExoPlayer 详细兼容
 > 记录见 `docs/android_exoplayer.md`。
 
-## 上游差异核对（2026-12-22，未合并）
+## 同步上游 34 个提交（2026-12-22）
+
+- 本地从 `origin/main@972d49b8d` 建立 `sync/upstream-20261222`，先以 `1b9e980ba` 保存上一批差异核对记录，
+  再以双亲合并提交 `11bda2bca832ca5c5a3bd788af12c0ba19b0439f` 纳入 `upstream/main@72422c23d`。
+  自共同祖先 `217fb54f5` 起的 34 个上游提交均已包含，解决 12 处内容冲突和 1 处修改/删除冲突。
+  本地 `main` 通过快进合入，本批未推送或发布。下节保留合并前的历史快照。
+- 普通页面、业务逻辑、播放器布局及依赖采用上游版本，`pubspec.lock` 与上游相同。保留 pili++ 应用身份、
+  版本、签名配置及 Android CI。沿用上游在线、离线和公共音频控制器拆分，移除旧的 `audio/controller.dart`，
+  在 `lib/pages/audio/base_controller.dart` 等文件接回 Media3 事件、音频焦点、音量均衡与会话释放。
+  `lib/services/audio_handler.dart` 结合实际播放会话处理通知切集。
+- `lib/pages/video/view.dart` 在上游布局中挂接手势和页面交接，`widgets/page_pull_transition.dart`
+  集中处理下拉竖屏全屏、上滑退出及小窗恢复。`widgets/video_header.dart` 用同一进度调整播放器和详情面板。
+  播放画面、字幕及控件使用公共播放器接口。应用内小窗仍默认关闭，开启时沿用原会话与 Texture。
+  后续同步需重点复核上游音频基类、视频页头部布局和通知控制逻辑，手势与会话状态继续集中在独立模块。
+- 同步后两项 DLNA 回归测试发现，`dlna_dart 0.1.4` 已处理旧设备的 `_urn`，重复转换会使控制地址包含 `/./`。
+  删除重复处理并保留控制地址和端口断言。新增小窗切源释放、两种恢复顺序测试，更新横竖视频过渡布局测试。
+
+### 验证记录
+
+- Flutter 3.50.3、Dart 3.14.3、Java 21、Android SDK 37。格式检查 1472 个文件，0 处变动。
+  `dart analyze` 报告 0 error、0 warning、77 info。`git diff --check` 通过，无未合并条目。
+- Flutter 全套测试 114/114 通过。主机缺少 MSVC，仅测试期间跳过 `cnativeapi` 的 Windows 原生构建钩子，
+  已恢复原始 `pubspec.yaml`。Android 构建未跳过该钩子。
+- 因 Windows 中文路径影响 Gradle，Android 验证使用 `D:\PiliSyncTools\verify` 下与合并提交一致的跟踪文件。
+  JVM 任务 `:app:testDebugUnitTest -x compileFlutterBuildDebug` 仅跳过 Flutter Debug 资源编译，7 组 44/44 通过。
+- 三种 ABI 的 Release 构建均通过。2026-12-22 12:56 +08:00 生成的本地验证包对应 `11bda2bca`，
+  经 aapt 核对均为 `pili++`、`com.shudo.plusplus`、`2.2.1+2026111601`，ABI 与文件名一致。
+  三包均包含 `libcnativeapi.so` 和 `libmpv.so`，尚未移除 mpv 原生库。
+- 验证机未配置正式签名。`tool/verify_release.ps1 -AllowAlreadyDelivered` 未通过，脚本按旧版
+  `Signer #1` 字段匹配，无法解析 Build Tools 37 的 `V2 Signer`。直接用 apksigner 复核三包均为
+  有效的 Android Debug v2 签名，证书与正式基线不符。仅供构建核验，不能覆盖正式版，未更新发布基线。
+
+| 本机验证包 | APK SHA-256 |
+| --- | --- |
+| `D:\PiliSyncTools\pili++-2.2.1-2026111601-arm64-v8a-release-11bda2bca-validation.apk` | `A907EAD76FC87201A803F411D8DFB61E1CA081A1C9DE9B4E760CF275214385C7` |
+| `D:\PiliSyncTools\pili++-2.2.1-2026111601-armeabi-v7a-release-11bda2bca-validation.apk` | `51929AC92FC7C231BDDEBF5A7594F7EEFAD124A142559CB4F0877854B43CFC34` |
+| `D:\PiliSyncTools\pili++-2.2.1-2026111601-x86_64-release-11bda2bca-validation.apk` | `95EB9393B8FAF64F2088CB0076B0F8A19C97C4112756194734BBAE5DC0CB3188` |
+
+### 待真机验证
+
+ADB 未发现已连接设备。需复核点播、直播、独立音频和切源时的控件、字幕、通知切集与音频焦点，
+详情页顶部下拉、评论区与非顶部防误触、上滑退出及短滑回弹，以及小窗交接时的连续画面与进度、
+多级返回、打开新视频或直播、前后台和系统 PiP 切换。自动化结果未覆盖实际设备上的播放与动画表现。
+
+## 上游差异核对（2026-12-22，合并前）
 
 - 从 `5anghe/PiliPlusPlus` 新克隆，初始工作区干净，`main` 与 `origin/main` 均在
   `972d49b8d3c28a8bb67d444260ea835841d1e39c`。已配置并抓取 `bggRGjQaUbCoE/PiliPlus`
