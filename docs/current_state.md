@@ -6,6 +6,42 @@
 > Git、源码和构建产物；结束任务前更新。长期规则见 `AGENTS.md`，ExoPlayer 详细兼容
 > 记录见 `docs/android_exoplayer.md`。
 
+## 同步分支签名构建与真机覆盖安装（2026-12-22）
+
+- 按用户授权将 `sync/upstream-20261222` 推送到 `5anghe/PiliPlusPlus`，提交
+  `61994754c6751f6f4d8372187e56d3e38d22e88f`。相对同步代码仅提高构建号，并带有同步记录。
+  未推送 `main`，未创建 GitHub Release。安装后更新的本地交付基线和记录未再次推送。
+- [Actions 50980574171](https://github.com/5anghe/PiliPlusPlus/actions/runs/50980574171) 通过 Flutter
+  格式、分析、测试和 Release Android。13:43 +08:00 完成三种 ABI 构建，仅下载并验证 ARM64 产物
+  `17516385595`，保存到 `D:/工作台/pili++-2.2.1-2026122201-arm64-v8a-release.apk`。
+  SHA-256 为 `053808A025CEBA0D537378AADC10826511446B59590E0A0E3C46166DEA1A4612`，与 Actions 一致。
+  通过 ASCII 路径下的同字节副本及 Build Tools 36 运行 `tool/verify_release.ps1` 严格校验，确认
+  `pili++`、`com.shudo.plusplus`、`2.2.1+2026122201`、arm64-v8a，正式签名与手机及项目基线一致，
+  `libapp.so` 含完整构建提交号。
+- 13:45:41 在三星 SM-S9180 使用 `adb install -r` 成功覆盖正式版，版本码从 `2026111601` 更新到
+  `2026122201`，首次安装时间及应用数据目录 inode 均未变化。`am start -W` 返回成功，主 Activity
+  已取得焦点。手机当时息屏，随后 ADB 断开，未确认亮屏画面。独立 dev 版保留。未复测登录状态、
+  播放、下拉竖屏全屏和应用内小窗。交付后已更新本地 `tool/release_baseline.json`。
+
+## 手机体验包（2026-12-22）
+
+- 13:20 +08:00 核实 GitHub Actions 的 Build 工作流可在分支推送或手动运行时使用仓库 Secrets 签名。
+  [最近的成功构建](https://github.com/5anghe/PiliPlusPlus/actions/runs/44009566293) 对应旧提交 `21fad9bf8`，
+  正式签名构建及上传均成功。合并提交仍仅在本地，待授权推送同步分支后可在 CI 构建并核对产物证书。
+- 13:18 +08:00 核对 SM-S9180 上的正式版，版本码为 `2026111601`，实装 APK 签名与项目正式证书基线一致。
+  本地合并后的同包名验证包使用 Android Debug 证书，工作区未配置原正式签名，无法原地更新。
+  未卸载、清除数据或替换正式版。需用原签名构建合并后的版本再覆盖安装。
+- 13:14 +08:00 用合并提交 `11bda2bca` 的验证副本和仓库既有 `dev=1` 配置构建了三种 ABI 的
+  Release 体验包。aapt 和 apksigner 核实应用为 `pili++ dev`、`com.shudo.plusplus.dev`、
+  `2.2.1+2026111601`，Android Debug 签名有效。该变体与正式版分开存储数据，未修改正式发布基线。
+- 13:16 +08:00 经 ADB 在三星 SM-S9180 安装 arm64-v8a 体验包，冷启动成功（1647 ms），确认主界面 Activity 在前台，正式版仍在。播放、手势及小窗尚待真机操作验证。
+
+| 体验包 | APK SHA-256 |
+| --- | --- |
+| `D:/工作台/pili++-dev-2.2.1-2026111601-arm64-v8a-release-11bda2bca.apk` | `789EBD61B81FCCD0E66F23062F063502DEF405E4770E832906293625C0BD412C` |
+| `D:/工作台/pili++-dev-2.2.1-2026111601-armeabi-v7a-release-11bda2bca.apk` | `FCB7E93814E492D3538A277084AF685AE950160A63053EFA33FF6DF4C0C049D5` |
+| `D:/工作台/pili++-dev-2.2.1-2026111601-x86_64-release-11bda2bca.apk` | `54C506B4801C484CEF21807DC275ABD43C78E984A4D8FDE749E7F758487182C6` |
+
 ## 同步上游 34 个提交（2026-12-22）
 
 - 本地从 `origin/main@972d49b8d` 建立 `sync/upstream-20261222`，先以 `1b9e980ba` 保存上一批差异核对记录，
