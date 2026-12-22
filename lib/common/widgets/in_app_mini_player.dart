@@ -316,16 +316,13 @@ class _MiniPlayerCard extends StatelessWidget {
             children: [
               _MiniPlayerVideo(player: player),
               if (!player.pipNoDanmaku && cid != null)
-                LayoutBuilder(
-                  builder: (context, constraints) => IgnorePointer(
-                    child: PlDanmaku(
-                      cid: cid,
-                      playerController: player,
-                      isPipMode: true,
-                      isFullScreen: false,
-                      isFileSource: player.isFileSource,
-                      size: constraints.biggest,
-                    ),
+                IgnorePointer(
+                  child: PlDanmaku(
+                    cid: cid,
+                    playerController: player,
+                    isPipMode: true,
+                    isFullScreen: false,
+                    isFileSource: player.isFileSource,
                   ),
                 ),
               AnimatedOpacity(

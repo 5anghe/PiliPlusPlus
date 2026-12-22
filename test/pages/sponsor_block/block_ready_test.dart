@@ -44,10 +44,10 @@ class _BlockHarness extends GetxController with BlockConfigMixin, BlockMixin {
   @override
   void removeBlockPlayingListener(ValueChanged<bool> listener) {}
   @override
-  Future<void> seekTo(Duration duration) async => seeks.add(duration);
+  Future<void> onSeek(Duration duration) async => seeks.add(duration);
   @override
   Future<void> onSkip(SegmentModel item, {bool isSkip = true}) =>
-      seekTo(Duration(milliseconds: item.segment.$2));
+      onSeek(Duration(milliseconds: item.segment.$2));
 
   void emit(int milliseconds) {
     for (final listener in positionCallbacks.toList()) {

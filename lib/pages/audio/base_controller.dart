@@ -1,32 +1,11 @@
 import 'dart:async';
 import 'dart:io' show Platform;
 
-import 'package:PiliPlus/common/constants.dart';
-import 'package:PiliPlus/common/widgets/dialog/simple_dialog_option.dart';
-import 'package:PiliPlus/grpc/audio.dart';
-import 'package:PiliPlus/grpc/bilibili/app/listener/v1.pb.dart'
-    show
-        DetailItem,
-        PlayURLResp,
-        PlaylistSource,
-        PlayInfo,
-        ThumbUpReq_ThumbType,
-        ListOrder,
-        DashItem,
-        ResponseUrl;
-import 'package:PiliPlus/http/browser_ua.dart';
-import 'package:PiliPlus/http/constants.dart';
-import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/models/common/audio_normalization.dart';
 import 'package:PiliPlus/models/video/play/url.dart' as http_model show Volume;
-import 'package:PiliPlus/pages/common/common_intro_controller.dart'
-    show FavMixin;
 import 'package:PiliPlus/pages/audio/exo_audio_event_tracker.dart';
-import 'package:PiliPlus/pages/dynamics_repost/view.dart';
-import 'package:PiliPlus/pages/main_reply/view.dart';
 import 'package:PiliPlus/pages/sponsor_block/block_mixin.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
-import 'package:PiliPlus/pages/video/introduction/ugc/widgets/triple_mixin.dart';
 import 'package:PiliPlus/plugin/pl_player/backends/mpv/mpv_volume_limiter.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/exo_player/exo_player_controller.dart';
@@ -37,49 +16,34 @@ import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/services/service_locator.dart';
 import 'package:PiliPlus/services/audio_session.dart';
 import 'package:PiliPlus/services/shutdown_timer_service.dart';
-import 'package:PiliPlus/utils/accounts.dart';
-import 'package:PiliPlus/utils/android/android_helper.dart';
-import 'package:PiliPlus/utils/connectivity_utils.dart';
-import 'package:PiliPlus/utils/extension/iterable_ext.dart';
 import 'package:PiliPlus/utils/extension/num_ext.dart';
 import 'package:PiliPlus/utils/extension/string_ext.dart';
-import 'package:PiliPlus/utils/global_data.dart';
-import 'package:PiliPlus/utils/id_utils.dart';
-import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
-import 'package:PiliPlus/utils/share_utils.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/utils.dart';
-import 'package:PiliPlus/utils/video_utils.dart';
-import 'package:fixnum/fixnum.dart' show Int64;
+import 'package:PiliPlus/utils/video_utils.dart' show playerHeaders;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 
-class AudioController extends GetxController
-    with
-        GetTickerProviderStateMixin,
-        TripleMixin,
-        FavMixin,
+mixin BaseAudioController<T>
+    on
+        GetxController,
+        TickerProvider,
         BlockConfigMixin,
         BlockMixin,
         AudioNormalizationMixin {
-  late Int64 id;
-  late Int64 oid;
-  late List<Int64> subId;
-  late int itemType;
-  Int64? extraId;
-  late final PlaylistSource from;
-  @override
-  late final bool isUgc = itemType == 1;
+  int? index;
+  List<T>? playlist;
+  final audioItem = Rxn<T>();
 
-  final audioItem = Rxn<DetailItem>();
-
+  Duration? start;
+  VideoDetailController? videoDetailController;
   bool _hasInit = false;
-  Player? player;
+  Player? _player;
   ExoPlayerController? _exoPlayer;
   StreamSubscription<ExoPlayerEvent>? _exoSubscription;
   ExoAudioEventTracker? _exoEventTracker;
@@ -88,7 +52,7 @@ class AudioController extends GetxController
   bool _isDisposed = false;
 
   late final bool useExoPlayer = Platform.isAndroid && Pref.useExoPlayer;
-  bool get playerReady => useExoPlayer ? _exoPlayer != null : player != null;
+  bool get playerReady => useExoPlayer ? _exoPlayer != null : _player != null;
   bool _openingMedia = false;
 
   List<PlayerInfoEntry> get playerInfoEntries {
@@ -114,7 +78,7 @@ class AudioController extends GetxController
         PlayerInfoEntry('AudioDecoder', state.audioDecoder ?? 'N/A'),
       ];
     }
-    final player = this.player;
+    final player = _player;
     if (player == null) return const [];
     final state = player.state;
     return [
@@ -135,14 +99,12 @@ class AudioController extends GetxController
   String get playerOutputVolumePercent => useExoPlayer
       ? ((_exoPlayer?.state.volume ?? Pref.playerVolume / 100) * 100)
             .toStringAsFixed(0)
-      : player?.getProperty('volume').subLength(3) ??
+      : _player?.getProperty('volume').subLength(3) ??
             Pref.playerVolume.toStringAsFixed(0);
 
   Future<void> applyPlayerVolumePreference(double volume) async {
     await _applyPlayerOutputVolume(volume);
   }
-
-  late int cacheAudioQa;
 
   late bool isDragging = false;
   final RxInt position = RxInt(0);
@@ -152,9 +114,6 @@ class AudioController extends GetxController
 
   List<StreamSubscription>? _subscriptions;
 
-  int? index;
-  List<DetailItem>? playlist;
-
   late double speed = 1.0;
 
   void setSpeed(double value) {
@@ -163,24 +122,12 @@ class AudioController extends GetxController
     if (useExoPlayer) {
       unawaited(_exoPlayer?.setPlaybackSpeed(value));
     } else {
-      unawaited(player?.setRate(value));
+      unawaited(_player?.setRate(value));
     }
-    _updatePlaybackState();
+    updatePlaybackState();
   }
 
   late final Rx<PlayRepeat> playMode = Pref.audioPlayMode.obs;
-
-  @override
-  late final isLogin = Accounts.main.isLogin;
-
-  Duration? _start;
-  VideoDetailController? _videoDetailController;
-
-  String? _prev;
-  String? _next;
-  bool get reachStart => _prev == null;
-
-  ListOrder order = ListOrder.ORDER_NORMAL;
 
   double? _lastVolume;
   double _audioFocusGain = 1;
@@ -196,7 +143,7 @@ class AudioController extends GetxController
     _statusTimer?.cancel();
     _statusTimer = Timer(
       const Duration(milliseconds: 500),
-      _updatePlaybackState,
+      updatePlaybackState,
     );
   }
 
@@ -237,20 +184,10 @@ class AudioController extends GetxController
   void onInit() {
     super.onInit();
     final args = Get.arguments;
-    oid = Int64(args['oid']);
-    final id = args['id'];
-    this.id = id != null ? Int64(id) : oid;
-    subId = (args['subId'] as List<int>?)?.map(Int64.new).toList() ?? [oid];
-    itemType = args['itemType'];
-    from = args['from'];
-    _start = args['start'];
-    final int? extraId = args['extraId'];
-    if (extraId != null) {
-      this.extraId = Int64(extraId);
-    }
+    start = args['start'];
     if (args['heroTag'] case String heroTag) {
       try {
-        _videoDetailController = Get.find<VideoDetailController>(tag: heroTag);
+        videoDetailController = Get.find<VideoDetailController>(tag: heroTag);
       } catch (_) {}
     }
 
@@ -265,6 +202,7 @@ class AudioController extends GetxController
       onSeek: onSeek,
       onSkipToNext: playNext,
       onSkipToPrevious: playPrev,
+      hasEpisodes: () => (playlist?.length ?? 0) > 1,
     );
     _audioSessionCallbacks = AudioSessionPlayerCallbacks(
       isPlaying: isPlaying,
@@ -274,25 +212,6 @@ class AudioController extends GetxController
     );
     audioSessionHandler?.registerStandalonePlayer(_audioSessionCallbacks);
 
-    _queryPlayList(isInit: true);
-
-    final String? audioUrl = args['audioUrl'];
-    final hasAudioUrl = audioUrl != null;
-    if (hasAudioUrl) {
-      _querySponsorBlock();
-      _onOpenMedia(
-        audioUrl,
-        ua: BrowserUa.pc,
-        referer: HttpString.baseUrl,
-        volume: _videoDetailController?.volume,
-      );
-    }
-    ConnectivityUtils.isWiFi.then((isWiFi) {
-      cacheAudioQa = isWiFi ? Pref.defaultAudioQa : Pref.defaultAudioQaCellular;
-      if (!hasAudioUrl) {
-        _queryPlayUrl();
-      }
-    });
     if (shutdownTimerService.isActive) {
       shutdownTimerService
         ..onPause = onPause
@@ -303,7 +222,7 @@ class AudioController extends GetxController
   bool isPlaying() {
     return useExoPlayer
         ? _exoPlayer?.state.playing ?? false
-        : player?.state.playing ?? false;
+        : _player?.state.playing ?? false;
   }
 
   Future<void> onPlay() async {
@@ -318,7 +237,7 @@ class AudioController extends GetxController
         }
         await player.play();
       } else {
-        await player?.play();
+        await _player?.play();
       }
     } catch (_) {
       await audioSessionHandler?.setActive(false);
@@ -330,150 +249,39 @@ class AudioController extends GetxController
     if (useExoPlayer) {
       await _exoPlayer?.pause();
     } else {
-      await player?.pause();
+      await _player?.pause();
     }
     if (!isInterrupt) {
       await audioSessionHandler?.setActive(false);
     }
   }
 
+  @override
   Future<void> onSeek(Duration duration) async {
     if (!playerReady || _isDisposed) return;
-    _updatePlaybackState(position: duration);
+    updatePlaybackState(position: duration);
     try {
       if (useExoPlayer) {
         await _exoPlayer?.seek(duration);
       } else {
-        await player?.seek(duration);
+        await _player?.seek(duration);
       }
     } catch (_) {
-      _updatePlaybackState();
+      updatePlaybackState();
       rethrow;
     }
   }
 
-  void _updateCurrItem(DetailItem item) {
+  Future<void> playOrPause() {
+    return isPlaying() ? onPause() : onPlay();
+  }
+
+  void didChangeDependencies(BuildContext context) {}
+  bool playPrev();
+  bool playNext();
+  void playIndex(int index);
+  void updateCurrItem(T item) {
     audioItem.value = item;
-    hasLike.value = item.stat.hasLike_7;
-    coinNum.value = item.stat.hasCoin_8 ? 2 : 0;
-    hasFav.value = item.stat.hasFav;
-    videoPlayerServiceHandler?.onVideoDetailChange(
-      item,
-      (subId.firstOrNull ?? oid).toInt(),
-      hashCode.toString(),
-    );
-  }
-
-  Future<void> _queryPlayList({
-    bool isInit = false,
-    bool isLoadPrev = false,
-    bool isLoadNext = false,
-  }) async {
-    final res = await AudioGrpc.audioPlayList(
-      id: id,
-      oid: isInit ? oid : null,
-      subId: isInit ? subId : null,
-      itemType: isInit ? itemType : null,
-      from: isInit ? from : null,
-      next: isLoadPrev
-          ? _prev
-          : isLoadNext
-          ? _next
-          : null,
-      extraId: extraId,
-      order: order,
-    );
-    if (res case Success(:final response)) {
-      if (isInit) {
-        late final paginationReply = response.paginationReply;
-        _prev = response.reachStart ? null : paginationReply.prev;
-        _next = response.reachEnd ? null : paginationReply.next;
-        final index = response.list.indexWhere((e) => e.item.oid == oid);
-        if (index != -1) {
-          this.index = index;
-          _updateCurrItem(response.list[index]);
-          playlist = response.list;
-        }
-      } else if (isLoadPrev) {
-        _prev = response.reachStart ? null : response.paginationReply.prev;
-        if (response.list.isNotEmpty) {
-          index += response.list.length;
-          playlist?.insertAll(0, response.list);
-        }
-      } else if (isLoadNext) {
-        _next = response.reachEnd ? null : response.paginationReply.next;
-        if (response.list.isNotEmpty) {
-          playlist?.addAll(response.list);
-        }
-      }
-    } else {
-      res.toast();
-    }
-  }
-
-  @pragma('vm:notify-debugger-on-exception')
-  void _querySponsorBlock() {
-    if (isUgc && enableSponsorBlock) {
-      try {
-        final bvid = IdUtils.av2bv(oid.toInt());
-        final cid = subId.first.toInt();
-        querySponsorBlock(bvid: bvid, cid: cid);
-      } catch (_) {}
-    }
-  }
-
-  Future<bool> _queryPlayUrl() async {
-    _querySponsorBlock();
-    final res = await AudioGrpc.audioPlayUrl(
-      itemType: itemType,
-      oid: oid,
-      subId: subId,
-    );
-    if (res case Success(:final response)) {
-      _onPlay(response);
-      return true;
-    } else {
-      res.toast();
-      return false;
-    }
-  }
-
-  void _onPlay(PlayURLResp data) {
-    final PlayInfo? playInfo = data.playerInfo.values.firstOrNull;
-    if (playInfo != null) {
-      http_model.Volume? volume;
-      if (playInfo.hasVolume()) {
-        final volumeInfo = playInfo.volume;
-        volume = http_model.Volume(
-          measuredI: volumeInfo.measuredI,
-          measuredLra: volumeInfo.measuredLra,
-          measuredTp: volumeInfo.measuredTp,
-          measuredThreshold: volumeInfo.measuredThreshold,
-          targetOffset: volumeInfo.targetOffset,
-          targetI: volumeInfo.targetI,
-          targetTp: volumeInfo.targetTp,
-        );
-      }
-      if (playInfo.hasPlayDash()) {
-        final playDash = playInfo.playDash;
-        final audios = playDash.audio;
-        if (audios.isEmpty) {
-          return;
-        }
-        position.value = 0;
-        final audio = audios.findTargetMedia((e) => e.id, cacheAudioQa);
-        _onOpenMedia(VideoUtils.getCdnUrl(audio.playUrls), volume: volume);
-      } else if (playInfo.hasPlayUrl()) {
-        final playUrl = playInfo.playUrl;
-        final durls = playUrl.durl;
-        if (durls.isEmpty) {
-          return;
-        }
-        final durl = durls.first;
-        position.value = 0;
-        _onOpenMedia(VideoUtils.getCdnUrl(durl.playUrls), volume: volume);
-      }
-    }
   }
 
   String? _lastUnsupportedExoAudioNormalization;
@@ -511,47 +319,59 @@ class AudioController extends GetxController
     }
   }
 
-  void _onOpenMedia(
+  int _openRevision = 0;
+  Future<void>? _initializing;
+
+  Future<void> onOpenMedia(
     String url, {
-    String ua = Constants.userAgentApp,
-    String? referer,
+    bool grpc = true,
     http_model.Volume? volume,
-  }) {
-    unawaited(
-      _openMedia(
+  }) async {
+    if (_isDisposed) return;
+    final revision = ++_openRevision;
+    final (ua, referer) = playerHeaders(grpc);
+    try {
+      await _openMedia(
         url,
+        revision: revision,
         ua: ua,
         referer: referer,
         volume: volume,
-      ).onError((error, stackTrace) {
-        if (_isDisposed) return;
-        _playerStatus = .paused;
-        _playerBuffering = false;
-        _stopStatusTimer();
-        animController.reverse();
-        _updatePlaybackState(debugLabel: 'onAudioOpenFailed');
-        for (final listener in _blockPlayingListeners) {
-          listener(false);
-        }
-        SmartDialog.showToast('音频播放失败');
-        Utils.reportError(
-          'Standalone audio open failed: $error',
-          stackTrace,
-        );
-      }),
-    );
+      );
+    } catch (error, stackTrace) {
+      if (revision != _openRevision) return;
+      if (_isDisposed) return;
+      _playerStatus = .paused;
+      _playerBuffering = false;
+      _stopStatusTimer();
+      animController.reverse();
+      updatePlaybackState(debugLabel: 'onAudioOpenFailed');
+      for (final listener in _blockPlayingListeners) {
+        listener(false);
+      }
+      SmartDialog.showToast('音频播放失败');
+      Utils.reportError(
+        'Standalone audio open failed: $error',
+        stackTrace,
+      );
+    }
   }
 
   Future<void> _openMedia(
     String url, {
+    required int revision,
     required String ua,
     String? referer,
     http_model.Volume? volume,
   }) async {
-    await _initPlayerIfNeeded();
+    await (_initializing ??= _initPlayerIfNeeded().whenComplete(
+      () => _initializing = null,
+    ));
+    if (revision != _openRevision) return;
     if (!playerReady || _isDisposed) return;
     final hasAudioFocus = await audioSessionHandler?.setActive(true) ?? true;
     if (!hasAudioFocus || _isDisposed || !playerReady) return;
+    if (revision != _openRevision) return;
     _stopStatusTimer();
     _openingMedia = true;
     try {
@@ -571,36 +391,41 @@ class AudioController extends GetxController
             'User-Agent': ua,
             'Referer': ?referer,
           },
-          position: _start ?? Duration.zero,
+          position: start ?? Duration.zero,
           playWhenReady: true,
           audioNormalization: _resolveExoAudioNormalization(volume),
         );
       } else {
-        final player = this.player!;
-        player.setMediaHeader(
-          userAgent: ua,
-          // mpv cannot clear referer option
-          headers: {'Referer': ?referer},
-        );
+        final player = _player!;
+        if (!isFileSource) {
+          player.setMediaHeader(
+            userAgent: ua,
+            // mpv cannot clear referer option
+            headers: {'Referer': ?referer},
+          );
+        }
         await player.open(
-          Media(url, start: _start, extras: audioFilterExtras(volume)),
+          Media(url, start: start, extras: audioFilterExtras(volume)),
           play: false,
         );
-        await onPlay();
+        if (revision == _openRevision && !_isDisposed) await onPlay();
       }
     } catch (_) {
-      await audioSessionHandler?.setActive(false);
+      if (revision == _openRevision) {
+        await audioSessionHandler?.setActive(false);
+      }
       rethrow;
     } finally {
-      _openingMedia = false;
+      if (revision == _openRevision) _openingMedia = false;
     }
-    _start = null;
-    if (!_isDisposed) await initSkip();
+    if (revision != _openRevision) return;
+    start = null;
+    if (!_isDisposed && !isFileSource) await initSkip();
   }
 
   PlayerStatus _playerStatus = .paused;
   bool _playerBuffering = false;
-  void _updatePlaybackState({Duration? position, String? debugLabel}) {
+  void updatePlaybackState({Duration? position, String? debugLabel}) {
     if (_isDisposed) return;
     final handler = videoPlayerServiceHandler;
     if (handler == null ||
@@ -608,7 +433,7 @@ class AudioController extends GetxController
       return;
     }
     final currentPosition =
-        (useExoPlayer ? _exoPlayer?.state.position : player?.state.position) ??
+        (useExoPlayer ? _exoPlayer?.state.position : _player?.state.position) ??
         Duration(seconds: this.position.value);
     handler.onUpdateState(
       _playerStatus,
@@ -622,8 +447,8 @@ class AudioController extends GetxController
 
   Future<void> _initPlayerIfNeeded() async {
     if (_hasInit) return;
-    _hasInit = true;
-    assert(player == null, _subscriptions = null);
+
+    assert(_player == null, _subscriptions = null);
     if (useExoPlayer) {
       try {
         final targetBuffer = Pref.bufferSize * 0x200000;
@@ -648,13 +473,17 @@ class AudioController extends GetxController
         _exoSubscription = player.events.listen(_handleExoEvent);
         await player.setPlaybackSpeed(speed);
         await _applyPlayerOutputVolume(Pref.playerVolume);
+        _hasInit = true;
       } catch (_) {
-        _hasInit = false;
+        await _exoSubscription?.cancel();
+        _exoSubscription = null;
+        await _exoPlayer?.dispose();
+        _exoPlayer = null;
         rethrow;
       }
       return;
     }
-    player = await Player.create(
+    _player = await Player.create(
       configuration: PlayerConfiguration(
         options: {
           if (Platform.isAndroid) 'ao': Pref.audioOutput,
@@ -663,26 +492,27 @@ class AudioController extends GetxController
       ),
     );
     if (isClosed) {
-      player!.dispose();
-      player = null;
+      _player!.dispose();
+      _player = null;
       return;
     }
     // >100% 的音量走 af 增益+限幅，避免直接放大 mpv volume 导致削波
     await _mpvVolumeLimiter.setVolumeCapped(
-      player,
+      _player,
       PlatformUtils.isDesktop ? desktopVolume.value : Pref.playerVolume / 100,
     );
-    final stream = player!.stream;
+    _hasInit = true;
+    final stream = _player!.stream;
     _subscriptions = [
       stream.position.listen((position) {
         if (isDragging) return;
         final seconds = position.inSeconds;
         if (seconds != this.position.value) {
           if (_statusTimer?.isActive != true) {
-            _updatePlaybackState(position: position);
+            updatePlaybackState(position: position);
           }
           this.position.value = seconds;
-          _videoDetailController?.playedTime = position;
+          videoDetailController?.playedTime = position;
         }
         for (final listener in _blockPositionListeners) {
           listener(position);
@@ -696,7 +526,7 @@ class AudioController extends GetxController
           animController.forward();
           _playerStatus = .playing;
           _stopStatusTimer();
-          _updatePlaybackState();
+          updatePlaybackState();
         } else {
           animController.reverse();
           _playerStatus = .paused;
@@ -710,12 +540,12 @@ class AudioController extends GetxController
         _playerBuffering = buffering;
         if (!_playerStatus.isCompleted) {
           _stopStatusTimer();
-          _updatePlaybackState();
+          updatePlaybackState();
         }
       }),
       stream.completed.listen((completed) {
         if (completed) {
-          _handlePlaybackCompleted(player!.state.duration);
+          _handlePlaybackCompleted(_player!.state.duration);
         }
       }),
     ];
@@ -742,7 +572,7 @@ class AudioController extends GetxController
       _playerStatus = .paused;
       _playerBuffering = false;
       speed = event.speed;
-      _updatePlaybackState(
+      updatePlaybackState(
         position: event.position,
         debugLabel: 'onAudioPlaybackFailed',
       );
@@ -769,7 +599,7 @@ class AudioController extends GetxController
       final seconds = event.position.inSeconds;
       if (seconds != position.value) {
         position.value = seconds;
-        _videoDetailController?.playedTime = event.position;
+        videoDetailController?.playedTime = event.position;
       }
     }
     for (final listener in _blockPositionListeners) {
@@ -805,12 +635,12 @@ class AudioController extends GetxController
       }
     }
     if (_statusTimer?.isActive != true || speedChanged) {
-      _updatePlaybackState(position: event.position);
+      updatePlaybackState(position: event.position);
     }
   }
 
   void _handlePlaybackCompleted(Duration mediaDuration) {
-    _videoDetailController?.playedTime = mediaDuration;
+    videoDetailController?.playedTime = mediaDuration;
     animController.reverse();
     _playerStatus = .completed;
     _playerBuffering = false;
@@ -828,7 +658,7 @@ class AudioController extends GetxController
         unawaited(audioSessionHandler?.setActive(false));
         break;
       case PlayRepeat.listOrder:
-        if (!playNext(nextPart: true)) {
+        if (!playNext()) {
           unawaited(audioSessionHandler?.setActive(false));
         }
         break;
@@ -836,7 +666,7 @@ class AudioController extends GetxController
         unawaited(onPlay());
         break;
       case PlayRepeat.listCycle:
-        if (!playNext(nextPart: true)) {
+        if (!playNext()) {
           if (index != null && index != 0 && playlist != null) {
             playIndex(0);
           } else {
@@ -862,331 +692,7 @@ class AudioController extends GetxController
     if (useExoPlayer) {
       await _exoPlayer?.setVolume((adjustedVolume / 100).clamp(0, 1));
     } else {
-      await _mpvVolumeLimiter.setVolumeCapped(player, adjustedVolume / 100);
-    }
-  }
-
-  @override
-  Future<void> actionLikeVideo() async {
-    if (!isLogin) {
-      SmartDialog.showToast('账号未登录');
-      return;
-    }
-    final newVal = !hasLike.value;
-    final res = await AudioGrpc.audioThumbUp(
-      oid: oid,
-      subId: subId,
-      itemType: itemType,
-      type: newVal
-          ? ThumbUpReq_ThumbType.LIKE
-          : ThumbUpReq_ThumbType.CANCEL_LIKE,
-    );
-    if (res case Success(:final response)) {
-      hasLike.value = newVal;
-      try {
-        audioItem.value!.stat
-          ..hasLike_7 = newVal
-          ..like += newVal ? 1 : -1;
-        audioItem.refresh();
-      } catch (_) {}
-      SmartDialog.showToast(response.message);
-    } else {
-      res.toast();
-    }
-  }
-
-  @override
-  Future<void> actionTriple() async {
-    if (!isLogin) {
-      SmartDialog.showToast('账号未登录');
-      return;
-    }
-    final res = await AudioGrpc.audioTripleLike(
-      oid: oid,
-      subId: subId,
-      itemType: itemType,
-    );
-    if (res case Success(:final response)) {
-      hasLike.value = true;
-      if (response.coinOk && !hasCoin) {
-        coinNum.value = 2;
-        GlobalData().afterCoin(2);
-        try {
-          audioItem.value!.stat
-            ..hasCoin_8 = true
-            ..coin += 2;
-          audioItem.refresh();
-        } catch (_) {}
-      }
-      hasFav.value = true;
-      if (!hasCoin) {
-        SmartDialog.showToast('投币失败');
-      } else {
-        SmartDialog.showToast('三连成功');
-      }
-    } else {
-      res.toast();
-    }
-  }
-
-  @override
-  int get copyright => audioItem.value?.arc.copyright ?? 1;
-
-  @override
-  Future<void> onPayCoin(int coin, bool coinWithLike) async {
-    final res = await AudioGrpc.audioCoinAdd(
-      oid: oid,
-      subId: subId,
-      itemType: itemType,
-      num: coin,
-      thumbUp: coinWithLike,
-    );
-    if (res.isSuccess) {
-      final updateLike = !hasLike.value && coinWithLike;
-      if (updateLike) {
-        hasLike.value = true;
-      }
-      coinNum.value += coin;
-      try {
-        final stat = audioItem.value!.stat
-          ..hasCoin_8 = true
-          ..coin += coin;
-        if (updateLike) {
-          stat
-            ..hasLike_7 = true
-            ..like += 1;
-        }
-        audioItem.refresh();
-      } catch (_) {}
-      GlobalData().afterCoin(coin);
-    } else {
-      res.toast();
-    }
-  }
-
-  @override
-  void showFavBottomSheet(BuildContext context, {bool isLongPress = false}) {
-    if (!isLogin) {
-      SmartDialog.showToast('账号未登录');
-      return;
-    }
-    if (enableQuickFav) {
-      if (!isLongPress) {
-        actionFavVideo(isQuick: true);
-      } else {
-        PageUtils.showFavBottomSheet(context: context, ctr: this);
-      }
-    } else if (!isLongPress) {
-      PageUtils.showFavBottomSheet(context: context, ctr: this);
-    }
-  }
-
-  void showReply() {
-    MainReplyPage.toMainReplyPage(
-      oid: oid.toInt(),
-      replyType: isUgc ? 1 : 14,
-    );
-  }
-
-  void actionShareVideo(BuildContext context) {
-    final audioUrl = isUgc
-        ? '${HttpString.baseUrl}/video/${IdUtils.av2bv(oid.toInt())}'
-        : '${HttpString.baseUrl}/audio/au$oid';
-    showDialog(
-      context: context,
-      builder: (_) => SimpleDialog(
-        clipBehavior: Clip.hardEdge,
-        contentPadding: const EdgeInsets.symmetric(vertical: 12),
-        children: [
-          DialogOption(
-            child: const Text('复制链接', style: TextStyle(fontSize: 14)),
-            onPressed: () {
-              Get.back();
-              Utils.copyText(audioUrl);
-            },
-          ),
-          DialogOption(
-            child: const Text('其它app打开', style: TextStyle(fontSize: 14)),
-            onPressed: () {
-              Get.back();
-              PiliAndroidHelper.openUrl(audioUrl);
-            },
-          ),
-          if (PlatformUtils.isMobile)
-            DialogOption(
-              child: const Text('分享视频', style: TextStyle(fontSize: 14)),
-              onPressed: () {
-                Get.back();
-                if (audioItem.value case DetailItem(
-                  :final arc,
-                  :final owner,
-                )) {
-                  ShareUtils.shareText(
-                    '${arc.title} '
-                    'UP主: ${owner.name}'
-                    ' - $audioUrl',
-                  );
-                }
-              },
-            ),
-          if (isLogin)
-            DialogOption(
-              child: const Text('分享至动态', style: TextStyle(fontSize: 14)),
-              onPressed: () {
-                Get.back();
-                if (audioItem.value case DetailItem(
-                  :final arc,
-                  :final owner,
-                )) {
-                  showModalBottomSheet(
-                    context: context,
-                    isScrollControlled: true,
-                    useSafeArea: true,
-                    builder: (context) => RepostPanel(
-                      rid: oid.toInt(),
-                      dynType: isUgc ? 8 : 256,
-                      pic: arc.cover,
-                      title: arc.title,
-                      uname: owner.name,
-                    ),
-                  );
-                }
-              },
-            ),
-          if (isUgc && isLogin)
-            DialogOption(
-              child: const Text('分享至消息', style: TextStyle(fontSize: 14)),
-              onPressed: () {
-                Get.back();
-                if (audioItem.value case DetailItem(
-                  :final arc,
-                  :final owner,
-                )) {
-                  try {
-                    PageUtils.pmShare(
-                      context,
-                      content: {
-                        "id": oid.toString(),
-                        "title": arc.title,
-                        "headline": arc.title,
-                        "source": 5,
-                        "thumb": arc.cover,
-                        "author": owner.name,
-                        "author_id": owner.mid.toString(),
-                      },
-                    );
-                  } catch (e) {
-                    SmartDialog.showToast(e.toString());
-                  }
-                }
-              },
-            ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> playOrPause() {
-    return isPlaying() ? onPause() : onPlay();
-  }
-
-  bool playPrev() {
-    if (index != null && playlist != null && playerReady) {
-      final prev = index! - 1;
-      if (prev >= 0) {
-        playIndex(prev);
-        return true;
-      }
-    }
-    return false;
-  }
-
-  bool playNext({bool nextPart = false}) {
-    if (nextPart) {
-      if (audioItem.value case DetailItem(:final parts)) {
-        if (parts.length > 1) {
-          final subId = this.subId.firstOrNull;
-          final nextIndex = parts.indexWhere((e) => e.subId == subId) + 1;
-          if (nextIndex != 0 && nextIndex < parts.length) {
-            final nextPart = parts[nextIndex];
-            oid = nextPart.oid;
-            this.subId = [nextPart.subId];
-            _queryPlayUrl().then((res) {
-              if (res) {
-                _videoDetailController = null;
-              }
-            });
-            return true;
-          }
-        }
-      }
-    }
-    if (index != null && playlist != null && playerReady) {
-      final next = index! + 1;
-      if (next < playlist!.length) {
-        if (next == playlist!.length - 1 && _next != null) {
-          _queryPlayList(isLoadNext: true);
-        }
-        playIndex(next);
-        return true;
-      }
-    }
-    return false;
-  }
-
-  void playIndex(int index, {List<Int64>? subId}) {
-    if (index == this.index && subId == null) return;
-    this.index = index;
-    final audioItem = playlist![index];
-    final item = audioItem.item;
-    oid = item.oid;
-    this.subId =
-        subId ??
-        (item.subId.isNotEmpty ? item.subId : [audioItem.parts.first.subId]);
-    itemType = item.itemType;
-    _queryPlayUrl().then((res) {
-      if (res) {
-        _videoDetailController = null;
-        _updateCurrItem(audioItem);
-      }
-    });
-  }
-
-  @override
-  (Object, int) get getFavRidType => (oid, isUgc ? 2 : 12);
-
-  @override
-  void updateFavCount(int count) {
-    try {
-      audioItem.value!.stat
-        ..hasFav = count > 0
-        ..favourite += count;
-      audioItem.refresh();
-    } catch (_) {}
-  }
-
-  Future<void> loadPrev(BuildContext context) async {
-    if (_prev == null) return;
-    final length = playlist!.length;
-    await _queryPlayList(isLoadPrev: true);
-    if (length != playlist!.length && context.mounted) {
-      (context as Element).markNeedsBuild();
-    }
-  }
-
-  Future<void> loadNext(BuildContext context) async {
-    if (_next == null) return;
-    final length = playlist!.length;
-    await _queryPlayList(isLoadNext: true);
-    if (length != playlist!.length && context.mounted) {
-      (context as Element).markNeedsBuild();
-    }
-  }
-
-  void onChangeOrder(ListOrder value) {
-    if (order != value) {
-      order = value;
-      _queryPlayList(isInit: true);
+      await _mpvVolumeLimiter.setVolumeCapped(_player, adjustedVolume / 100);
     }
   }
 
@@ -1196,16 +702,12 @@ class AudioController extends GetxController
   @override
   int get currPosInMilliseconds => useExoPlayer
       ? _exoPlayer?.state.position.inMilliseconds ?? 0
-      : player?.state.position.inMilliseconds ?? 0;
+      : _player?.state.position.inMilliseconds ?? 0;
 
   @override
   int? get timeLength => useExoPlayer
       ? _exoPlayer?.state.duration.inMilliseconds ?? 0
-      : player?.state.duration.inMilliseconds ?? 0;
-
-  @override
-  Future<void>? seekTo(Duration duration) => onSeek(duration);
-
+      : _player?.state.duration.inMilliseconds ?? 0;
   @override
   bool get autoPlay => true;
 
@@ -1219,7 +721,7 @@ class AudioController extends GetxController
   bool get blockMediaReady => useExoPlayer
       ? _exoPlayer?.isCurrentMediaReady ?? false
       : !_openingMedia &&
-            (player?.state.duration ?? Duration.zero) > Duration.zero;
+            (_player?.state.duration ?? Duration.zero) > Duration.zero;
 
   @override
   bool get blockPlayerPlaying => isPlaying();
@@ -1247,6 +749,8 @@ class AudioController extends GetxController
   @override
   void onClose() {
     _isDisposed = true;
+    _openRevision++;
+    videoDetailController = null;
     _stopStatusTimer();
     shutdownTimerService
       ..onPause = null
@@ -1268,8 +772,8 @@ class AudioController extends GetxController
     _subscriptions?.forEach((e) => e.cancel());
     _subscriptions?.clear();
     _subscriptions = null;
-    player?.dispose();
-    player = null;
+    _player?.dispose();
+    _player = null;
     _exoEventTracker?.dispose();
     _exoEventTracker = null;
     unawaited(_exoSubscription?.cancel());
@@ -1280,19 +784,5 @@ class AudioController extends GetxController
     _blockPlayingListeners.clear();
     animController.dispose();
     super.onClose();
-  }
-}
-
-extension on DashItem {
-  Iterable<String> get playUrls sync* {
-    yield baseUrl;
-    yield* backupUrl;
-  }
-}
-
-extension on ResponseUrl {
-  Iterable<String> get playUrls sync* {
-    yield url;
-    yield* backupUrl;
   }
 }

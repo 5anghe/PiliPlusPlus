@@ -62,6 +62,7 @@ typedef _StandalonePlayerControls = ({
   Future<void>? Function(Duration position) onSeek,
   void Function()? onSkipToNext,
   void Function()? onSkipToPrevious,
+  bool Function()? hasEpisodes,
 });
 
 typedef _StatusConfig = (
@@ -69,6 +70,19 @@ typedef _StatusConfig = (
   bool isBuffering,
   bool isLive,
   double speed,
+  bool hasEpisodes,
+);
+
+const _skipToPrevious = MediaControl(
+  androidIcon: 'drawable/ic_player_skip_previous',
+  label: 'Previous',
+  action: .skipToPrevious,
+);
+
+const _skipToNext = MediaControl(
+  androidIcon: 'drawable/ic_player_skip_next',
+  label: 'Next',
+  action: .skipToNext,
 );
 
 class VideoPlayerServiceHandler extends BaseAudioHandler with SeekHandler {
@@ -96,7 +110,6 @@ class VideoPlayerServiceHandler extends BaseAudioHandler with SeekHandler {
   final Map<String, _StandalonePlayerControls> _standalonePlayers = {};
   bool enableBackgroundPlay = Pref.enableBackgroundPlay;
 
-  bool Function()? isPlaying;
   Future<void>? Function()? onPlay;
   Future<void>? Function()? onPause;
   Future<void>? Function(Duration position)? onSeek;
@@ -113,6 +126,7 @@ class VideoPlayerServiceHandler extends BaseAudioHandler with SeekHandler {
     required Future<void>? Function(Duration position) onSeek,
     void Function()? onSkipToNext,
     void Function()? onSkipToPrevious,
+    bool Function()? hasEpisodes,
   }) {
     _standalonePlayers.remove(ownerId);
     _standalonePlayers[ownerId] = (
@@ -121,6 +135,7 @@ class VideoPlayerServiceHandler extends BaseAudioHandler with SeekHandler {
       onSeek: onSeek,
       onSkipToNext: onSkipToNext,
       onSkipToPrevious: onSkipToPrevious,
+      hasEpisodes: hasEpisodes,
     );
     _applyStandalonePlayerControls();
   }
@@ -175,11 +190,13 @@ class VideoPlayerServiceHandler extends BaseAudioHandler with SeekHandler {
     // Retained mini-player sessions have no page owner. Never find a stale page
     // or reinterpret a next/previous media key as a ten-second seek.
     final controller = switch (playOwner.type) {
-      UgcIntroController when Get.isRegistered<UgcIntroController>(tag: tag) =>
+      const (UgcIntroController)
+          when Get.isRegistered<UgcIntroController>(tag: tag) =>
         Get.find<UgcIntroController>(tag: tag),
-      PgcIntroController when Get.isRegistered<PgcIntroController>(tag: tag) =>
+      const (PgcIntroController)
+          when Get.isRegistered<PgcIntroController>(tag: tag) =>
         Get.find<PgcIntroController>(tag: tag),
-      LocalIntroController
+      const (LocalIntroController)
           when Get.isRegistered<LocalIntroController>(tag: tag) =>
         Get.find<LocalIntroController>(tag: tag),
       _ => null,
@@ -259,7 +276,13 @@ class VideoPlayerServiceHandler extends BaseAudioHandler with SeekHandler {
       return;
     }
 
-    final newConfig = (status, isBuffering, isLive, speed);
+    final newConfig = (
+      status,
+      isBuffering,
+      isLive,
+      speed,
+      !isLive && _hasEpisodes,
+    );
     // Keep sub-second seeks visible rather than deduplicating by whole seconds.
     if (_lastConfig == newConfig &&
         _lastPos == position &&
@@ -291,6 +314,12 @@ class VideoPlayerServiceHandler extends BaseAudioHandler with SeekHandler {
     );
   }
 
+  bool get _hasEpisodes {
+    return _currentStandaloneControls?.hasEpisodes?.call() ??
+        _findIntroController()?.hasEpisodes ??
+        false;
+  }
+
   void _updateState(
     AudioProcessingState state,
     bool playing,
@@ -298,15 +327,18 @@ class VideoPlayerServiceHandler extends BaseAudioHandler with SeekHandler {
     required Duration position,
     required double speed,
   }) {
+    final hasEpisodes = !isLive && _hasEpisodes;
     playbackState.add(
       playbackState.value.copyWith(
         processingState: state,
         updatePosition: position,
         speed: speed,
         controls: [
+          if (hasEpisodes) _skipToPrevious,
           if (isLive) _refresh else _rewind,
           if (playing) _pause else _play,
           if (isLive) _dm else _fastForward,
+          if (hasEpisodes) _skipToNext,
         ],
         playing: playing,
         systemActions: const {.seek},
