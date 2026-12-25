@@ -46,7 +46,7 @@ mixin _VideoPageTransitions on State<VideoDetailPageV>, TickerProvider {
   }
 
   bool get _isDetailAtTop {
-    final controller = videoDetailController.scrollCtr;
+    final controller = videoDetailController.nestedScrollController;
     return controller.hasClients &&
         controller.position.pixels <= controller.position.minScrollExtent + 0.5;
   }
@@ -60,7 +60,9 @@ mixin _VideoPageTransitions on State<VideoDetailPageV>, TickerProvider {
     1,
     (_pageRootKey.currentContext?.size?.height ?? 0) -
         padding.top -
-        videoDetailController.videoHeight,
+        (videoDetailController.useVerticalLayout
+            ? videoDetailController.maxVideoHeight
+            : videoDetailController.minVideoHeight),
   );
 
   bool get _canPullVideoIntoMiniPlayer {
@@ -111,7 +113,7 @@ mixin _VideoPageTransitions on State<VideoDetailPageV>, TickerProvider {
           'pgcType': videoDetailController.pgcType,
           'cover': videoDetailController.cover.value,
           'videoType': videoDetailController.videoType,
-          'isVertical': videoDetailController.isVertical.value,
+          'dimension': videoDetailController.currentDimension,
           if (videoDetailController.isFileSource)
             'entry': videoDetailController.entry,
         });

@@ -268,14 +268,10 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   Future<void> playerListener(PlayerStatus status) async {
     _overlayContext?.refresh();
 
-    final state = videoDetailController.scrollKey.currentState;
-    if (state != null && state.mounted) {
-      final position = (state.outerController as ExtendedNestedScrollController)
-          .nestedPositions
-          .single;
-      if (status.isPlaying && position.pixels != 0) {
-        position.localJumpTo(0);
-      }
+    final positions = videoDetailController.nestedScrollController.positions;
+    if (positions.isNotEmpty) {
+      final position = positions.single as NestedScrollPosition;
+      if (status.isPlaying) position.localJumpTo(0);
       position.applyContentDimensions(
         position.minScrollExtent,
         position.maxScrollExtent + videoDetailController.lastPinnedHeight,
@@ -560,10 +556,6 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
 
   double _pinnedHeaderSliverHeightBuilder(double viewportDimension) {
     if (!isShowing) return videoDetailController.lastPinnedHeight;
-    if (videoDetailController.tmpVideoHeight case final height?) {
-      videoDetailController.tmpVideoHeight = null;
-      return videoDetailController.lastPinnedHeight = height;
-    }
     final isFullScreen = this.isFullScreen;
     return videoDetailController.lastPinnedHeight =
         (isFullScreen && !_isPullingOutOfPortraitFullscreen) || !isPortrait
@@ -573,18 +565,19 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
         : kToolbarHeight;
   }
 
-  List<Widget> _headerSliverBuilder(bool isPipMode) {
-    final vertical = videoDetailController.isVertical.value;
-    final fullscreen = isFullScreen;
+  List<Widget> _headerSliverBuilder(bool isPipMode, bool isFullScreen) {
+    final vertical = videoDetailController.useVerticalLayout;
     return [
       AnimatedBuilder(
         animation: _pagePullAnimation,
         child: videoPlayer(),
         builder: (context, child) => VideoHeader(
           padding: padding,
+          ratio: videoDetailController.ratio,
+          controller: videoDetailController.nestedScrollController,
           isVertical: vertical,
           isFullScreen:
-              (fullscreen && !_isPullingOutOfPortraitFullscreen) ||
+              (isFullScreen && !_isPullingOutOfPortraitFullscreen) ||
               !isPortrait ||
               isPipMode,
           expansion: _pagePullAnimation.value,
@@ -606,11 +599,12 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
         child: ExtendedNestedScrollView(
           onlyOneScrollInBody: true,
           physics: platformClampingPhysics,
-          key: videoDetailController.scrollKey,
-          controller: videoDetailController.scrollCtr,
+          key: videoDetailController.nestedKey,
+          controller: videoDetailController.nestedScrollController,
           scrollBehavior: const NoOverscrollIndicator(),
           pinnedHeaderSliverHeightBuilder: _pinnedHeaderSliverHeightBuilder,
-          headerSliverBuilder: (_, _) => _headerSliverBuilder(isPipMode),
+          headerSliverBuilder: (_, _) =>
+              _headerSliverBuilder(isPipMode, isFullScreen),
           body: MiniScaffold(
             key: videoDetailController.childKey,
             body: Column(

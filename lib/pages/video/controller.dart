@@ -30,6 +30,7 @@ import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
 import 'package:PiliPlus/models_new/media_list/media_list.dart';
 import 'package:PiliPlus/models_new/pgc/pgc_info_model/result.dart';
 import 'package:PiliPlus/models_new/video/video_detail/data.dart';
+import 'package:PiliPlus/models_new/video/video_detail/dimension.dart';
 import 'package:PiliPlus/models_new/video/video_detail/episode.dart' as ugc;
 import 'package:PiliPlus/models_new/video/video_pbp/data.dart';
 import 'package:PiliPlus/models_new/video/video_play_info/subtitle.dart';
@@ -55,7 +56,6 @@ import 'package:PiliPlus/services/download/download_service.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/connectivity_utils.dart';
 import 'package:PiliPlus/utils/extension/nested_scroll_ext.dart';
-import 'package:PiliPlus/utils/extension/num_ext.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
@@ -69,7 +69,7 @@ import 'package:PiliPlus/utils/video_utils.dart';
 import 'package:collection/collection.dart';
 import 'package:dio/dio.dart' show Options;
 import 'package:extended_nested_scroll_view/extended_nested_scroll_view.dart'
-    show ExtendedNestedScrollViewState;
+    show ExtendedNestedScrollViewState, NestedScrollPosition;
 import 'package:flutter/foundation.dart' show kDebugMode, compute;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:flutter_volume_controller/flutter_volume_controller.dart';
@@ -185,35 +185,39 @@ class VideoDetailController extends GetxController
 
   PlayerStatus? playerStatus;
 
-  late final scrollKey = GlobalKey<ExtendedNestedScrollViewState>();
-  late final RxBool isVertical;
-  late final RxDouble scrollRatio = 0.0.obs;
+  late final nestedKey = GlobalKey<ExtendedNestedScrollViewState>();
+  ScrollController? _nestedScrollController;
+  ScrollController get nestedScrollController =>
+      _nestedScrollController ??= ScrollController();
 
-  ScrollController? _scrollCtr;
-  ScrollController get scrollCtr => _scrollCtr ??= ScrollController();
+  late double ratio;
+  late bool verticalLayout;
+  late final RxBool isVertical;
+  bool get useVerticalLayout => isVertical.value || verticalLayout;
+  Dimension? currentDimension;
+  late final RxDouble scrollRatio = 0.0.obs;
 
   late double minVideoHeight;
   late double maxVideoHeight;
-  late double videoHeight;
-  double? tmpVideoHeight;
   late double lastPinnedHeight = maxVideoHeight;
 
   void onSetVideoConstraints(
-    double videoHeight,
     double minVideoHeight,
     double maxVideoHeight,
   ) {
-    this.videoHeight = videoHeight;
     this.minVideoHeight = minVideoHeight;
     this.maxVideoHeight = maxVideoHeight;
   }
 
-  void refreshPage() {
-    scrollKey.currentState?.refresh();
+  void _refreshPage() {
+    final positions = _nestedScrollController?.positions;
+    if (positions == null || positions.isEmpty) return;
+    (positions.single as NestedScrollPosition).localJumpTo(0);
+    nestedKey.currentState?.refresh();
   }
 
   void animToTop([_]) {
-    scrollKey.currentState?.animToTop();
+    nestedKey.currentState?.animToTop();
   }
 
   bool _needRefreshOnDimensionChanged(bool isVertical) {
@@ -237,10 +241,10 @@ class VideoDetailController extends GetxController
           final part = ugcIntroCtr.videoDetail.value.pages?.firstWhereOrNull(
             (e) => e.cid == cid,
           );
-          if (part != null) {
+          if (part != null && part.dimension != null) {
             final dimension = part.dimension!;
-            width = dimension.width!;
-            height = dimension.height!;
+            width = dimension.width;
+            height = dimension.height;
           } else {
             return;
           }
@@ -248,9 +252,17 @@ class VideoDetailController extends GetxController
           return;
         }
       }
-      final newIsVertical = height > width;
-      if (_scrollCtr?.hasClients != true) {
-        videoHeight = newIsVertical ? maxVideoHeight : minVideoHeight;
+
+      final dimension = Dimension(width: width, height: height);
+      currentDimension = dimension;
+      final layoutInfo = dimension.layoutInfo;
+      final newRatio = layoutInfo.ratio;
+      final newIsVertical = layoutInfo.isVertical;
+      verticalLayout = layoutInfo.verticalLayout;
+      final needsRefresh = ratio != newRatio;
+      ratio = newRatio;
+
+      if (_nestedScrollController?.hasClients != true) {
         if (isVertical.rawValue != newIsVertical) {
           isVertical.value = newIsVertical;
           _needRefreshOnDimensionChanged(newIsVertical);
@@ -259,48 +271,11 @@ class VideoDetailController extends GetxController
       }
       if (isVertical.rawValue != newIsVertical) {
         isVertical.value = newIsVertical;
-        final newVideoHeight = newIsVertical ? maxVideoHeight : minVideoHeight;
-        if (videoHeight != newVideoHeight) {
-          if (newVideoHeight > videoHeight) {
-            // current minVideoHeight
-            videoHeight = maxVideoHeight;
-            if (_needRefreshOnDimensionChanged(newIsVertical)) {
-              tmpVideoHeight = maxVideoHeight;
-              refreshPage();
-            }
-          } else {
-            // current maxVideoHeight
-            final currentHeight = (maxVideoHeight - scrollCtr.offset)
-                .toPrecision(2);
-            double minVideoHeightPrecise = minVideoHeight.toPrecision(2);
-            if (currentHeight == minVideoHeightPrecise) {
-              videoHeight = minVideoHeight;
-              if (_needRefreshOnDimensionChanged(newIsVertical)) {
-                tmpVideoHeight = minVideoHeight;
-                refreshPage();
-              }
-            } else if (currentHeight < minVideoHeightPrecise) {
-              // expand
-              videoHeight = minVideoHeight;
-              if (_needRefreshOnDimensionChanged(newIsVertical)) {
-                tmpVideoHeight = minVideoHeight;
-                refreshPage();
-              }
-            } else {
-              // collapse
-              videoHeight = minVideoHeight;
-              if (_needRefreshOnDimensionChanged(newIsVertical)) {
-                tmpVideoHeight = minVideoHeight;
-                refreshPage();
-              }
-            }
-          }
+        if (_needRefreshOnDimensionChanged(newIsVertical) || needsRefresh) {
+          _refreshPage();
         }
-      } else {
-        if (scrollCtr.offset != 0 && autoPlay) {
-          tmpVideoHeight = maxVideoHeight;
-          refreshPage();
-        }
+      } else if (needsRefresh) {
+        _refreshPage();
       }
     } catch (_) {}
   }
@@ -389,7 +364,13 @@ class VideoDetailController extends GetxController
     pgcType = args['pgcType'];
     heroTag = args['heroTag'];
     cover = RxString(args['cover'] ?? '');
-    isVertical = RxBool(args['isVertical'] ?? false);
+
+    currentDimension = args['dimension'];
+    final layoutInfo =
+        currentDimension?.layoutInfo ?? Dimension.kVideoLayoutInfo;
+    ratio = layoutInfo.ratio;
+    isVertical = RxBool(layoutInfo.isVertical);
+    verticalLayout = layoutInfo.verticalLayout;
 
     sourceType = args['sourceType'] ?? SourceType.normal;
     isFileSource = sourceType == SourceType.file;
@@ -779,16 +760,8 @@ class VideoDetailController extends GetxController
     seek ??= getFirstSegment();
     await plPlayerController.setDataSource(
       isFileSource
-          ? FileSource(
-              dir: entry.entryDirPath,
-              typeTag: entry.typeTag!,
-              isMp4: entry.mediaType == 1,
-              hasDashAudio: entry.hasDashAudio,
-            )
-          : NetworkSource(
-              videoSource: videoUrl!,
-              audioSource: audioUrl,
-            ),
+          ? FileSource.fromEntry(entry)
+          : NetworkSource(videoSource: videoUrl!, audioSource: audioUrl),
       seekTo: seek,
       duration: data.timeLength == null
           ? null
@@ -1345,7 +1318,7 @@ class VideoDetailController extends GetxController
     introScrollCtr?.dispose();
     introScrollCtr = null;
     tabCtr.dispose();
-    _scrollCtr?.dispose();
+    _nestedScrollController?.dispose();
     subtitles.clear();
     subtitleSources.clear();
     _toolbarAnimCtr?.dispose();

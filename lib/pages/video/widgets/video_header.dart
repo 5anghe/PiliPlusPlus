@@ -29,7 +29,6 @@ import 'package:piliplus_share/video_box_constraints.dart';
 const _kMinExtent = kToolbarHeight;
 
 typedef VideoHeaderCallback = void Function(
-  double videoHeight,
   double minVideoHeight,
   double maxVideoHeight,
 );
@@ -37,27 +36,33 @@ typedef VideoHeaderCallback = void Function(
 class VideoHeader extends SingleChildRenderObjectWidget {
   const VideoHeader({
     super.key,
+    required this.ratio,
     required this.isVertical,
     required this.isFullScreen,
     required this.padding,
     this.expansion = 0,
     required this.callback,
+    required this.controller,
     required super.child,
   });
 
+  final double ratio;
   final bool isVertical;
   final bool isFullScreen;
   final EdgeInsets padding;
   final VideoHeaderCallback callback;
+  final ScrollController controller;
   final double expansion;
 
   @override
   RenderObject createRenderObject(BuildContext context) {
     return _RenderVideoHeader(
+      ratio: ratio,
       isVertical: isVertical,
       isFullScreen: isFullScreen,
       padding: padding,
       callback: callback,
+      controller: controller,
       expansion: expansion,
     );
   }
@@ -69,6 +74,7 @@ class VideoHeader extends SingleChildRenderObjectWidget {
   ) {
     renderObject
       ..expansion = expansion
+      ..ratio = ratio
       ..padding = padding
       ..isVertical = isVertical
       ..isFullScreen = isFullScreen;
@@ -77,14 +83,18 @@ class VideoHeader extends SingleChildRenderObjectWidget {
 
 class _RenderVideoHeader extends RenderSliverSingleBoxAdapter {
   _RenderVideoHeader({
+    required this._ratio,
     required this._isVertical,
     required this._isFullScreen,
     required this.padding,
     required this._callback,
+    required this._controller,
     required this._expansion,
   });
 
   final VideoHeaderCallback _callback;
+  final ScrollController _controller;
+
   double _expansion;
   set expansion(double value) {
     if (value == _expansion) return;
@@ -94,10 +104,27 @@ class _RenderVideoHeader extends RenderSliverSingleBoxAdapter {
 
   EdgeInsets padding;
 
+  bool _isDirty = false;
+
+  double _ratio;
+  set ratio(double value) {
+    if (_ratio == value) return;
+    _ratio = value;
+    _isDirty = true;
+    markNeedsLayout();
+  }
+
+  double _lastOffset = 0.0;
+
   bool _isFullScreen;
   bool get isFullScreen => _isFullScreen;
   set isFullScreen(bool value) {
     if (_isFullScreen == value) return;
+    if (value) {
+      _lastOffset = constraints.scrollOffset;
+    } else {
+      _controller.positions.single.correctPixels(_lastOffset);
+    }
     _isFullScreen = value;
     markNeedsLayout();
   }
@@ -115,11 +142,12 @@ class _RenderVideoHeader extends RenderSliverSingleBoxAdapter {
   late double _maxVideoHeight;
   SliverConstraints? _constraints;
   void _initIfNeeded(SliverConstraints constraints) {
-    if (_constraints == constraints) {
+    if (!_isDirty && _constraints == constraints) {
       _initVideoHeight();
       return;
     }
 
+    _isDirty = false;
     _constraints = constraints;
     final crossExtent = constraints.crossAxisExtent;
     final mainExtent = constraints.viewportMainAxisExtent + padding.top;
@@ -132,13 +160,16 @@ class _RenderVideoHeader extends RenderSliverSingleBoxAdapter {
       shortestSide = crossExtent;
     }
     _minVideoHeight = shortestSide / Style.aspectRatio16x9;
-    _maxVideoHeight = math.max(longestSide * 0.65, shortestSide);
+    final maxHeight = longestSide * 0.65;
+    _maxVideoHeight = _isVertical
+        ? math.min(maxHeight, shortestSide / _ratio)
+        : maxHeight;
     _initVideoHeight();
   }
 
   void _initVideoHeight() {
     _videoHeight = isVertical ? _maxVideoHeight : _minVideoHeight;
-    _callback(_videoHeight, _minVideoHeight, _maxVideoHeight);
+    _callback(_minVideoHeight, _maxVideoHeight);
   }
 
   @override
@@ -166,12 +197,12 @@ class _RenderVideoHeader extends RenderSliverSingleBoxAdapter {
         cacheExtent: mainExtent,
       );
     } else {
-      // The sliver owns the visible extent, so the following body moves in
-      // lockstep with the texture without reparenting the player during a drag.
+      // The restored offset is subtracted below. Include it in the expanded
+      // target so the first frame out of fullscreen still fills the viewport.
+      final fullExtent =
+          constraints.viewportMainAxisExtent + constraints.scrollOffset;
       final extent =
-          _videoHeight +
-          math.max(0.0, constraints.viewportMainAxisExtent - _videoHeight) *
-              _expansion;
+          _videoHeight + math.max(0.0, fullExtent - _videoHeight) * _expansion;
 
       final double shrinkOffset = math.min(
         constraints.scrollOffset,
