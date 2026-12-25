@@ -1,10 +1,54 @@
 # pili++ 当前项目状态
 
-> 最后核对：2026-12-22 +08:00
+> 最后核对：2026-12-25 +08:00
 >
 > 本文件记录会随开发变化、但后续任务必须知道的事实。开始任务时先核对这里与实际
 > Git、源码和构建产物；结束任务前更新。长期规则见 `AGENTS.md`，ExoPlayer 详细兼容
 > 记录见 `docs/android_exoplayer.md`。
+
+## 同步上游 22 个提交（2026-12-25）
+
+- 按用户要求先推送 `sync/upstream-20261222`，`origin` 同名分支从 `61994754c` 快进到 `33a593f89`，
+  包含上次签名包的交付记录和安装基线。随后拉取 `upstream/main@8800b6e05`，在本地以双亲提交
+  `452f0b3103878d7f1aa6866258658baaa10e4583` 合入。合并结果未再推送。`main@aab8a70a7` 和
+  `origin/main@972d49b8d` 均未变动。
+- 合并前工作区干净。共同祖先为 `72422c23d`，本地独有 208 个提交、142 个文件，上游新增 22 个提交、
+  66 个文件，重叠 14 个文件。解决视频页、视频头部、`pubspec.yaml` 和账号删除测试 4 处冲突。
+  合并相对第一父提交改动 68 个文件，新增 2666 行、删除 1629 行。上游这 22 个提交已全部纳入。
+- 接受上游登录续期、仅缓存音频、UGC 全部分 P 缓存、双指双击弹幕、直播文本复制、默认收藏夹编辑、
+  视频布局和依赖更新。保留 `pili++` 的应用身份、`2.2.1+2026122201`、签名配置及 Media3 桥接。
+  本次没有发布、安装或修改正式交付基线。
+- `video_header.dart` 在上游恢复滚动位置时补偿动画高度，修复上滑退出全屏首帧少显示原滚动距离的问题。
+  `page_pull_transition.dart` 沿用单个播放器和详情面板联动，读取新滚动控制器和布局尺寸。视频控制器保留
+  当前视频的 `Dimension` 供小窗恢复。后续同步仍需核对视频页的尺寸、滚动及路由参数，继续将手势逻辑
+  留在独立组件中。未改动 Android 原生播放器或小窗服务。
+
+### 自动化验证
+
+- 使用隔离的 Flutter 3.50.4、Dart 3.14.4 和 Java 21。`flutter pub get --enforce-lockfile` 通过。
+  Linux 环境没有 PowerShell，按 `lib/scripts/patch.ps1` 的顺序用 `git apply` 应用 Android 构建所需补丁。
+- `dart analyze` 退出码为 0，无错误或警告。73 条 info 均位于本次合并未改动的文件中。
+- 格式检查覆盖 1474 个文件，0 处变动。`flutter test --no-pub` 全部 127 项通过，包含三种视频比例下的
+  下拉、全屏返回、非零滚动位置和播放器组件复用。Android `:app:testDebugUnitTest` 通过 44 项，
+  运行时跳过 `compileFlutterBuildDebug`。`git diff --check` 通过。
+- 22:03 +08:00 完成 `flutter build apk --release --split-per-abi --no-pub`。构建在合并提交前启动，
+  所用代码与 `452f0b310` 一致。Build Tools 36 的 `aapt`、`apksigner` 及 APK 内原生库检查确认
+  三包均为 `pili++`、`com.shudo.plusplus`、`2.2.1+2026122201`，各自只包含目标 ABI。
+  本地未配置正式签名，三包均为 Android Debug 证书，SHA-256 为
+  `605E52FEE4F1598F47AA87B8C048DBB92D9696265334454DC8BBB5845F57BAE5`。
+  仅用于构建验证，无法覆盖已安装的正式版。
+
+| 本地验证包 | APK SHA-256 |
+| --- | --- |
+| `/var/lib/codeg-pi/projects/PiliPlusPlus/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk` | `70DFCBDEDE6E108642DDBB57228E512FC39FA0E109D6198D82A46A3987AA895A` |
+| `/var/lib/codeg-pi/projects/PiliPlusPlus/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk` | `49202CE0160994ECD08B0D49709FA3384786980F32134B03EF6A9FCB7D5A8620` |
+| `/var/lib/codeg-pi/projects/PiliPlusPlus/build/app/outputs/flutter-apk/app-x86_64-release.apk` | `092F09057FF80EBD5E4950ABE2F0AC6FEA5EC075A3800F2758C39E7535DF5D84` |
+
+### 待真机验证
+
+- ADB 未连接设备。需验证 Media3 点播、直播、音频缓存播放和切源，双指双击与缩放、上下滑手势共存，
+  全屏返回的滚动位置，以及分 P 切换后小窗恢复、连续返回、系统 PiP 和后台媒体控制。
+  自动化未验证真机画面或 `Texture` 连续性，仍不能据此确认 Android 已完整替代 mpv。
 
 ## 同步分支签名构建与真机覆盖安装（2026-12-22）
 
