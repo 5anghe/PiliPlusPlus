@@ -38,8 +38,7 @@ void main() {
                           isFullScreen: fullscreen,
                           padding: const EdgeInsets.only(top: 24),
                           expansion: expansion,
-                          callback: (min, max) =>
-                              reported = vertical ? max : min,
+                          callback: (height, _, _) => reported = height,
                           child: const SizedBox.expand(key: video),
                         ),
                         const SliverToBoxAdapter(
