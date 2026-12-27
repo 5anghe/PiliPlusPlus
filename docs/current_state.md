@@ -1,10 +1,56 @@
 # pili++ 当前项目状态
 
-> 最后核对：2026-12-25 +08:00
+> 最后核对：2026-12-27 +08:00
 >
 > 本文件记录会随开发变化、但后续任务必须知道的事实。开始任务时先核对这里与实际
 > Git、源码和构建产物；结束任务前更新。长期规则见 `AGENTS.md`，ExoPlayer 详细兼容
 > 记录见 `docs/android_exoplayer.md`。
+
+## 同步上游 11 个提交（2026-12-27）
+
+- 合并前工作区干净，本地 `main` 与 `origin/main` 同为 `411a3ac8385d22533628a98bff83ada8c864ce0c`。
+  共同祖先为 `8800b6e05ae68101b538487fe441999dc9878062`，本地独有 211 个提交、涉及 144 个文件，
+  上游新增 11 个提交、涉及 24 个文件，两侧重叠 8 个文件。
+- 在 `sync/upstream-20261227` 生成双亲提交 `a6d901d533195b7fc3b24555cd780cee84ff61ce`，
+  两个父提交分别为原 `main` 和 `upstream/main@c29576f975c03a6608126eb755c415ed496ed5bf`。
+  合并相对第一父提交改动 22 个文件，新增 967 行、删除 154 行。包含上游密码登录 Geetest4 验证、
+  动态及评论布局、直播安全区及弹幕短帧处理、JNI 生成流程和 Linux 链接调整。
+- 视频页使用 `VideoHeader` 提供的窗口态基准高度计算播放区域重叠，只有窗口态播放区域被遮挡时才重置
+  滚动位置。全屏仍由已有转场逻辑恢复滚动位置，转场测试已改用新的高度回调。小窗恢复使用的原始视频
+  `Dimension`、PGC 切集时的 `seasonId` 和 PiP JNI 回调均保留。绑定由 `jnigen 1.1.1` 生成，
+  要求的 JNI 接口版本为 1.2，锁定的 `jni 1.3.0` 满足该要求。
+- 同步分支已快进合入本地 `main`，`origin/main` 仍指向原提交。应用身份、版本、签名配置和
+  正式交付基线未变更。
+
+### 自动化验证
+
+- 使用隔离的 Flutter 3.50.4、Dart 3.14.4 和 Java 21。按 `lib/scripts/patch.ps1 android` 的顺序
+  应用 Flutter、`material_ui` 和 `cupertino_ui` 补丁，`flutter pub get --enforce-lockfile` 通过。
+- 格式检查覆盖 1475 个文件，0 处变动。`dart analyze` 通过，无错误或警告。74 条 info 中，73 条位于
+  本批未修改的文件，另 1 条来自上游登录代码中可简化的可空变量声明。`git diff --check` 通过。
+- `flutter test --no-pub --reporter expanded` 共 133 项通过，覆盖三种视频比例的转场、非零滚动位置和
+  播放器组件复用，以及 6 项新增直播弹幕帧头测试。
+- `:app:testDebugUnitTest --rerun --console=plain -x compileFlutterBuildDebug` 重新执行 7 个测试套件，
+  44 项全部通过。Flutter 的 Android Release 编译由下述构建命令单独执行。
+- 基于源码合并提交 `a6d901d5`，于 11:30 +08:00 完成 `flutter build apk --release --split-per-abi --no-pub`。
+  `aapt`、`apksigner` 和 APK 库目录检查确认三包均为 `pili++`、`com.shudo.plusplus`、
+  `2.2.1+2026122201`，各自仅含目标 ABI，均使用 Android Debug 证书，证书 SHA-256 为
+  `605E52FEE4F1598F47AA87B8C048DBB92D9696265334454DC8BBB5845F57BAE5`。构建产物仅供本地验证。
+
+| 本地验证包（`build/app/outputs/flutter-apk/`） | APK SHA-256 |
+| --- | --- |
+| `app-arm64-v8a-release.apk` | `F4A7811173985F99BC4D345F2FFD39FD2E078EE35466D078FB91FAF94D9A5303` |
+| `app-armeabi-v7a-release.apk` | `AABDD8F2F7B153C0FA30D5C4831619BD0CE1061874734EC2CC822AA99E78847E` |
+| `app-x86_64-release.apk` | `B24D3C4208C6E5DD7224A9062A7E088DE470C5ABF4D003EC8A4C1CBCFB3CA733` |
+
+2026-12-25 的本地验证包已保存在 `/var/lib/codeg-pi/.cache/piliplus-check-20261227/previous-validation-apks/`。
+
+### 待真机验证
+
+- ADB 未连接 Android 设备。待验证 Media3 点播、直播、独立音频和切源，暂停后从不同滚动位置恢复播放，
+  下拉竖屏全屏及上滑退出的滚动恢复，分 P 或剧集切换后的小窗恢复、连续返回、系统 PiP 和后台媒体控制。
+  上游 Geetest4 密码登录和短信风控流程也待真机验证。
+- 本批 APK 仍包含 `libmpv.so`，Android 完整替代 mpv 的验收仍待完成。
 
 ## 同步分支合入 main 并推送（2026-12-25）
 
