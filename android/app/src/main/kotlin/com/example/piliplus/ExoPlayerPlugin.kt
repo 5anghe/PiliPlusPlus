@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Layout
 import android.text.Spanned
 import android.text.style.AbsoluteSizeSpan
@@ -38,6 +39,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.text.HorizontalTextInVerticalContextSpan
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
@@ -149,8 +151,7 @@ private class ExoPlayerManager(
                 }
                 "open" -> {
                     val player = session(call.requiredLong("id"))
-                    val videoUrl = call.requiredString("videoUrl")
-                    val audioUrl = call.argument<String>("audioUrl")
+                    val urls = requireNotNull(Media3StreamUrls.fromMap(call.arguments as Map<*, *>))
                     val headers = call.argument<Map<String, String>>("headers").orEmpty()
                     val expectedWidth = call.argument<Number>("expectedWidth")?.toInt()
                     val expectedHeight = call.argument<Number>("expectedHeight")?.toInt()
@@ -163,8 +164,8 @@ private class ExoPlayerManager(
                         call.argument<Map<*, *>>("audioNormalization"),
                     )
                     player.open(
-                        videoUrl,
-                        audioUrl,
+                        urls,
+                        call.argument<Number>("bitrate")?.toLong() ?: 0L,
                         headers,
                         expectedWidth,
                         expectedHeight,
@@ -186,18 +187,23 @@ private class ExoPlayerManager(
                     result.success(null)
                 }
                 "retry" -> {
-                    val positionMs = call.argument<Number>("positionMs")?.toLong() ?: 0L
-                    val playWhenReady = call.argument<Boolean>("playWhenReady") ?: false
-                    val session = requiredSession(call)
-                    if (call.argument<Boolean>("forceSoftwareVideo") == true) {
-                        session.retryWithSoftwareVideo(positionMs, playWhenReady)
-                    } else {
-                        session.retry(positionMs, playWhenReady)
-                    }
+                    requiredSession(call).retryFailure(
+                        generation = call.requiredLong("generation"),
+                        softwareVideo = call.argument<Boolean>("forceSoftwareVideo") == true,
+                        lastAttempt = call.argument<Boolean>("lastAttempt") ?: false,
+                    )
+                    result.success(null)
+                }
+                "resolvePlaybackUrls" -> {
+                    requiredSession(call).resolvePlaybackUrls(
+                        call.requiredLong("generation"),
+                        call.requiredLong("token"),
+                        Media3StreamUrls.fromMap(call.arguments as Map<*, *>),
+                    )
                     result.success(null)
                 }
                 "seekTo" -> {
-                    requiredSession(call).player.seekTo(
+                    requiredSession(call).seekTo(
                         call.argument<Number>("positionMs")?.toLong() ?: 0L,
                     )
                     result.success(null)
@@ -371,6 +377,17 @@ private class ExoPlayerSession(
     )
     private val animatedWebpTasks = ConcurrentHashMap<Long, AnimatedWebpCapture>()
     private val disposed = AtomicBoolean(false)
+    private var recovery: Media3NetworkRecovery? = null
+    private val networkObserver = Media3NetworkObserver(context, mainHandler) { boundaryNs ->
+        val state = player.playbackState
+        if (state != Player.STATE_ENDED &&
+            (state != Player.STATE_IDLE || recovery?.terminal == true ||
+                player.playerError?.isNetworkFailure() == true)
+        ) {
+            Log.i(EXO_PLAYER_TAG, "Network changed session=$id generation=$mediaGeneration")
+            recovery?.handover(idle = state == Player.STATE_IDLE, boundaryNs = boundaryNs)
+        }
+    }
     private val applicationSubtitles = Media3ApplicationSubtitles(
         context = context,
         handler = mainHandler,
@@ -403,8 +420,8 @@ private class ExoPlayerSession(
     }
 
     fun open(
-        videoUrl: String,
-        audioUrl: String?,
+        urls: Media3StreamUrls,
+        bitrate: Long,
         headers: Map<String, String>,
         expectedWidth: Int?,
         expectedHeight: Int?,
@@ -416,14 +433,31 @@ private class ExoPlayerSession(
         audioNormalization: AudioNormalizationConfiguration?,
     ) {
         audioNormalizationProcessor.setConfiguration(audioNormalization)
+        networkObserver.stop()
+        recovery?.close()
+        recovery = null
         mediaGeneration = generation
         mediaRequest = MediaRequest(
-            videoUrl,
-            audioUrl,
+            urls,
+            bitrate,
             headers,
             isLive,
             audioNormalization,
         )
+        if (urls.online) {
+            recovery = Media3NetworkRecovery(
+                urls, isLive, SystemClock::elapsedRealtime,
+                reopen = { replacement ->
+                    mediaRequest = checkNotNull(mediaRequest).copy(urls = replacement)
+                    prepareMedia(player.currentPosition, player.playWhenReady)
+                },
+                refresh = { token ->
+                    sendEvent(baseEvent("refreshUrls") + ("token" to token))
+                },
+                exhausted = ::networkRecoveryFailed,
+            )
+            networkObserver.start()
+        }
         videoDecoder = null
         audioDecoder = null
         firstVideoFrameRendered = false
@@ -599,7 +633,23 @@ private class ExoPlayerSession(
             .setAllowCrossProtocolRedirects(true)
             .setDefaultRequestProperties(request.headers)
         request.headers["User-Agent"]?.let(httpFactory::setUserAgent)
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpFactory)
+        val owner = recovery
+        val factory = if (owner == null) httpFactory else {
+            val load = owner.newLoad()
+            DataSource.Factory {
+                Media3ResumingDataSource(
+                    httpFactory,
+                    // Live reconnects always start at the live edge, without a Range request.
+                    epoch = { load.epoch },
+                    boundaryNs = { load.boundaryNs },
+                    bytesRead = { count -> load.bytes.addAndGet(count.toLong()) },
+                    onResumeFailure = { epoch ->
+                        mainHandler.post { owner.resumeFailed(load, epoch) }
+                    },
+                )
+            }
+        }
+        val dataSourceFactory = DefaultDataSource.Factory(context, factory)
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
 
         fun source(url: String): MediaSource {
@@ -640,6 +690,9 @@ private class ExoPlayerSession(
     }
 
     override fun onEvents(player: Player, events: Player.Events) {
+        if (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_ENDED) {
+            recovery?.ready()
+        }
         applicationSubtitles.synchronize()
         emitState()
     }
@@ -722,7 +775,67 @@ private class ExoPlayerSession(
         )
     }
 
-    fun retry(positionMs: Long, playWhenReady: Boolean) {
+    fun seekTo(positionMs: Long) {
+        val recoverIdle = recovery != null &&
+            (recovery?.terminal == true || player.playerError?.isNetworkFailure() == true)
+        recovery?.seek()
+        player.seekTo(positionMs)
+        if (recoverIdle) {
+            prepareMedia(positionMs, player.playWhenReady)
+        }
+    }
+
+    fun retryFailure(generation: Long, softwareVideo: Boolean, lastAttempt: Boolean) {
+        // Never restore position or play intent captured before a delayed retry.
+        if (generation != mediaGeneration || player.playerError == null) return
+        if (softwareVideo) {
+            retryWithSoftwareVideo(player.currentPosition, player.playWhenReady)
+            return
+        }
+        if (player.playerError?.isNetworkFailure() == true) {
+            val network = recovery
+            if (network != null) {
+                network.retry(lastAttempt)
+            } else {
+                retry(player.currentPosition, player.playWhenReady)
+            }
+        }
+    }
+
+    fun resolvePlaybackUrls(generation: Long, token: Long, urls: Media3StreamUrls?) {
+        if (generation != mediaGeneration) return
+        if (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_ENDED) {
+            recovery?.ready()
+        } else {
+            recovery?.resolved(token, urls)
+        }
+    }
+
+    private fun networkRecoveryFailed(reason: String) {
+        val failure = player.playerError
+        val details = if (failure == null) {
+            mapOf(
+                "errorCode" to PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                "errorCodeName" to "ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT",
+                "category" to "network",
+                "message" to reason,
+                "positionMs" to player.currentPosition,
+                "playWhenReady" to player.playWhenReady,
+                "mediaDescription" to mediaRequest?.diagnosticDescription,
+            )
+        } else {
+            serializePlaybackError(failure, player.currentPosition, player.playWhenReady,
+                videoDecoder, audioDecoder, mediaRequest?.diagnosticDescription)
+        }
+        Log.w(EXO_PLAYER_TAG, "Network recovery session=$id generation=$mediaGeneration: $reason")
+        // Flutter abandons audio focus on terminal failure. A later handover must stay paused.
+        player.pause()
+        player.stop()
+        sendEvent(baseEvent("error") + ("error" to (details + mapOf(
+            "phase" to "networkRecovery", "recoverable" to false,
+        ))))
+    }
+    private fun retry(positionMs: Long, playWhenReady: Boolean) {
         player.apply {
             this.playWhenReady = playWhenReady
             if (mediaRequest?.isLive == true) {
@@ -735,7 +848,7 @@ private class ExoPlayerSession(
         emitState()
     }
 
-    fun retryWithSoftwareVideo(positionMs: Long, playWhenReady: Boolean) {
+    private fun retryWithSoftwareVideo(positionMs: Long, playWhenReady: Boolean) {
         if (softwareVideoFallback || !configuration.effectiveHardwareDecoding) {
             retry(positionMs, playWhenReady)
             return
@@ -1046,6 +1159,18 @@ private class ExoPlayerSession(
     }
 
     fun emitProgress() {
+        recovery?.let { active ->
+            val bitrate = mediaRequest?.bitrate?.takeIf { it > 0 }
+                ?: ((player.videoFormat?.bitrate ?: 0).coerceAtLeast(0).toLong() +
+                    (player.audioFormat?.bitrate ?: 0).coerceAtLeast(0))
+            active.sample(
+                buffering = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING,
+                playing = player.isPlaying,
+                bufferedMs = player.totalBufferedDuration,
+                bitrate = bitrate,
+                speed = player.playbackParameters.speed.toDouble(),
+            )
+        }
         sendEvent(
             baseEvent("progress") + mapOf(
                 "positionMs" to player.currentPosition.coerceAtLeast(0L),
@@ -1146,6 +1271,9 @@ private class ExoPlayerSession(
 
     fun dispose() {
         if (!disposed.compareAndSet(false, true)) return
+        networkObserver.stop()
+        recovery?.close()
+        recovery = null
         applicationSubtitles.dispose()
         subtitleCueSequence.incrementAndGet()
         subtitleEncoder.shutdownNow()
@@ -1435,12 +1563,14 @@ private fun transformCapturedFrame(
 }
 
 private data class MediaRequest(
-    val videoUrl: String,
-    val audioUrl: String?,
+    val urls: Media3StreamUrls,
+    val bitrate: Long,
     val headers: Map<String, String>,
     val isLive: Boolean,
     val audioNormalization: AudioNormalizationConfiguration?,
 ) {
+    val videoUrl = urls.video
+    val audioUrl = urls.audio
     val description: String
         get() = buildString {
             append("video: ")
@@ -1693,6 +1823,10 @@ private fun errorCategory(errorCode: Int): String = when (errorCode) {
     else -> "unexpected"
 }
 
+private fun PlaybackException.isNetworkFailure() = isRecoverablePlaybackError(
+    errorCode,
+    causeChain().filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()?.responseCode,
+)
 private fun isRecoverablePlaybackError(errorCode: Int, httpStatus: Int?): Boolean = when (errorCode) {
     PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
     PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
@@ -1700,7 +1834,8 @@ private fun isRecoverablePlaybackError(errorCode: Int, httpStatus: Int?): Boolea
     -> true
 
     PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
-        httpStatus == 408 || httpStatus == 429 || (httpStatus != null && httpStatus >= 500)
+        httpStatus == 403 || httpStatus == 404 || httpStatus == 408 || httpStatus == 410 ||
+            httpStatus == 429 || (httpStatus != null && httpStatus >= 500)
 
     else -> false
 }

@@ -1,10 +1,111 @@
 # pili++ 当前项目状态
 
-> 最后核对：2026-12-27 +08:00
+> 最后核对：2026-12-28 +08:00
 >
 > 本文件记录会随开发变化、但后续任务必须知道的事实。开始任务时先核对这里与实际
 > Git、源码和构建产物；结束任务前更新。长期规则见 `AGENTS.md`，ExoPlayer 详细兼容
 > 记录见 `docs/android_exoplayer.md`。
+
+## Media3 切网续传、低速恢复与备用地址（2026-12-28，待真机验证）
+
+- 在 `main` / `origin/main` 的 `985d55196` 上接续上次中断的工作。五个子会话分别实现续传、
+  低速策略和备用地址传递，执行独立 HTTP 实验并复核集成。源码、测试和本批记录一同提交。
+  本次未同步上游，未改应用身份、签名配置、下拉转场或小窗所有权。新增上游冲突面集中在
+  视频和直播控制器的媒体源构造、`NetworkSource` 及播放器通道参数，恢复决策留在 Android 模块。
+- `ExoPlayerPlugin.kt` 只对在线源启用 `Media3NetworkObserver`，新默认网络经系统验证并稳定
+  500 ms 后处理。`Media3ResumingDataSource` 在旧请求下一次可读或读失败时按已交付字节数请求
+  同 URL 的剩余范围，要求强 ETag、正确 206、区间和总长度一致。未通过校验则由原会话按当前进度
+  重开媒体源，直播直接回到直播点。不会主动绑定 Wi-Fi 或绕过系统默认路由。阻塞中的读取仍需等
+  返回或超时，实际 CDN 缺少强 ETag 时可能重新缓冲，不能保证无感。稳定期内新开的请求不重复迁移。
+- `Media3NetworkRecovery` 与 `Media3RecoveryPolicy` 沿用 250 ms 播放器时钟。缓冲不足 2 秒且
+  持续缓冲时，按倍速换算可播放时长及码率。2 秒窗口低于需求一半，或未知码率时 4 秒零进展，
+  依次尝试重连、原进度重开、备用地址、重新取址。采样恢复至少间隔 3 秒，稳定播放 10 秒重置。
+  明确网络错误仍由 Flutter 重试次数和延时控制，优先使用备用地址，最后一次尝试重新取址。
+  耗尽后暂停并上报错误。暂停、拖动、已恢复就绪、切源、释放和并行 DASH 回调均有独立保护。
+- `playback_url_refresh.dart` 按选中画质、编码和音轨匹配点播地址，直播匹配协议、格式、编码和
+  画质。请求参数随 `NetworkSource` 保存，避免小窗恢复依赖已退出的页面。文件和多段 `edl://`
+  不参与网络恢复。未新增依赖，未调整 mpv 流程。后续同步优先保留这些独立模块和最小调用点。
+- 最终 `dart format --output=none --set-exit-if-changed lib test` 检查 1478 个文件，无变化。
+  `dart analyze` 退出 0，74 条既有 info 与上轮基线相同。完整 Flutter 147 项、Android
+  `:app:testDebugUnitTest` 80 项全部通过。`git diff --check` 和新增文件空白检查通过。
+  Media3 1.10.1 真实 `DefaultHttpDataSource` + JVM 回环服务 20/20，另测稳定期新开请求 1/1。
+  其中 384 KiB 拼接与原数据逐字节一致，服务器忽略 Range 时第二次请求未读正文。测试使用 JVM
+  平台适配，不含系统路由和解码渲染。临时日志在 `/tmp/pili-recovery.4Ec7QV/`。
+- 13:29:36 +08:00 完成 `flutter build apk --release --split-per-abi --no-pub`。相对 HEAD 的 17 个
+  源码和测试文件按路径排序后汇总 `sha256sum` 的 SHA-256 为
+  `3e95550a23891187bdb7234b87553f5970a81f7fd2762860d799026fa31b9d57`。
+  三包均为 `pili++`、`com.shudo.plusplus`、`2.2.1+2026122201`，各自仅含目标 ABI。
+  `apksigner verify` 校验通过，Android Debug 证书 SHA-256 为
+  `605e52fee4f1598f47aa87b8c048dbb92d9696265334454dc8bbb5845f57bae5`，与正式基线不同。
+  仅构建验证，未正式交付，未改 `tool/release_baseline.json`。按用户要求删除本批两轮构建的
+  APK、重复副本和 `.apk.sha1` 文件，保留上一批验证包备份。下表仅保留末轮构建的历史记录。
+
+| 原验证构建路径（已删除） | APK SHA-256 |
+|---|---|
+| `/var/lib/codeg-pi/projects/PiliPlusPlus/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk` | `b1389cc65255060d286a787c18b6067c2a039c136f3ed10690145005494bb0df` |
+| `/var/lib/codeg-pi/projects/PiliPlusPlus/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk` | `4853489e300af2ff9eb541dba02ad95c18639122454722726f476c9e4b128a3c` |
+| `/var/lib/codeg-pi/projects/PiliPlusPlus/build/app/outputs/flutter-apk/app-x86_64-release.apk` | `7bd593552025e466764f1cc1638f7536b1d6b54a048bb51b7a9860ba6b8c14b2` |
+
+**待真机验证**。ADB 和本机设备列表为空。优先复现蜂窝与 Wi-Fi 双向切换，核对旧网流量停止、
+新网实际取流、真实 CDN 响应及音画连续性。复测断网恢复、低速、切画质和分 P、暂停与拖动、
+倍速、直播与独立音频、控制层、竖屏全屏、后台、应用内小窗和系统 PiP。未宣称已完成真机验收。
+
+## Media3 切网恢复开发中断点（2026-12-28）
+
+- 用户已选定分阶段方案，并要求由子会话分工处理。上次开发中断后，`main` 仍在 `985d55196`。
+  工作区有未跟踪的 `Media3NetworkObserver.kt` 和 `Media3NetworkObserverTest.kt`，播放器尚未引用
+  该监听器。已有续传实验独立于应用，当前工作区尚未接入切网续传、持续低速恢复或备用 CDN 切换。
+- 本次仅核对会话和工作区并补记状态。未改播放器、未运行新增测试、未构建或真机验证。
+  继续时先核对监听器测试和播放会话的注册、释放，再接入旧请求识别和断点续传。
+
+## Media3 点播切网优化评估（2026-12-28）
+
+- 仅评估方案，未实施。`HEAD` 仍为 `985d55196`，工作区只有本文件的排查和评估记录。推荐在原生
+  播放会话内监听应用默认网络变化，按网络标识去重，等待可用性验证和短暂稳定期。只处理切网前
+  打开的在线请求。缓冲充足时让已有数据继续播放，下一次取流优先通过新默认网络续传。暂停时
+  保留暂停意图，不为恢复主动开播。切源、seek、释放或网络再次变化时丢弃旧恢复任务。
+- Media3 1.10.1 的 `ExoPlayerImpl.prepare()` 在非 IDLE 状态直接返回，缓冲中调用已有 `retry()`
+  不能保证重建请求。独立 JVM 回环实验用 `DefaultHttpDataSource` 和 `DataSpec.subrange()` 从偏移
+  8192 开始读取 384 KiB，读完 256 KiB 后重新请求剩余 128 KiB，206 响应拼接后逐字节一致。
+  实验校验逻辑识别了 200 整体响应、206 偏移错一字节和 ETag 改变。默认数据源在 `open()` 内可能
+  已经为 200 响应跳读数据，落地时需避免大文件从头下载。测试未涉及真实 CDN、系统切网或播放器渲染。
+- 续传不安全或继续卡顿时，限次在原会话内按当前进度重开媒体源，再按需重新取址。直播按直播点
+  重连，本地文件不参与。待真机验证双向切网、旧网流量停止、新网流量归属、画面与声音连续性，
+  以及暂停、拖动、后台、小窗和 PiP。仅更新文档，未重新构建或发布，未增加上游源码冲突面。
+
+## Media3 点播切网卡顿排查（2026-12-28）
+
+- 起始工作区干净，`main` 与 `origin/main` 同为 `985d55196`。只抓取上游 `main` 做对照，
+  共同祖先 `c29576f97`，`upstream/main` 为 `34bb65cee`，上游多 11 个提交。未合并、未改应用源码、
+  未打包或发布。工作区只更新本记录，没有新增播放器、下拉转场或小窗的上游冲突面。
+- 上游和本地的 Android 点播均在查询播放地址时读取网络类型，画质缓存为空才按 Wi-Fi 或移动网络
+  设置默认画质，随后选定音视频地址。播放中切网没有触发重新选源。`lib/http/init.dart:254` 的
+  切网监听仅在 iOS 启动，重建的是 Dio 连接池。上游 `lib/plugin/pl_player/controller.dart:1126`
+  对特定 mpv 错误做条件重开。上游新增提交未修复当前视频切网后持续低速的问题。
+- `lib/pages/video/controller.dart:897,1023,1032` 选出的单路视频及可选音频经
+  `lib/plugin/pl_player/controller.dart:1490` 交给 `ExoPlayerPlugin.kt:598` 的 `DefaultHttpDataSource`。
+  Media3 1.10.1 的默认带宽估计会感知网络类型变化，但没有获得同一视频的多档可切换流。
+  Media3 内部有加载错误重试。应用层通过 `onPlayerError` 和 `_handleExoFailure` 处理可恢复错误，
+  `ExoPlayerPlugin.kt:725` 的网络重试沿用原媒体源，单纯缓冲或吞吐过低不触发重新取址。
+  播放器菜单「重载视频」会调用 `queryVideoUrl(fromReset: true)`，可用于手动对照。
+- 用本地项目缓存的 Media3 1.10.1 实际 HTTP 数据源在 JVM 回环服务器做了 3 轮模拟。Android 辅助
+  API 使用替身，HTTP 由 JDK 实现。首批数据后完全停发在 8008–8009 ms 报超时（2002）。每秒继续
+  发送 1 KiB，后续 10 KiB 耗时 9995–10004 ms，均无读取错误。对照组在相同地址发起新请求，
+  服务器按设计立即发完数据。该实验只验证读取超时条件，未模拟 Android 路由、真实 CDN 或完整播放。
+- `flutter test --no-pub --reporter expanded` 全部 133 项通过。Android `:app:testDebugUnitTest`
+  （离线重跑，排除 `compileFlutterBuildDebug`）7 个套件共 44 项通过。`git diff --check` 通过。
+  现有测试不含真机切网场景。
+- 用户提供的三星 SM-S9180、`2.2.1+2026122201` USB 排查摘要显示，12:16:40 Wi-Fi 关闭，12:17:03
+  Wi-Fi 恢复并通过验证。之后一次 10.56 秒采样中，应用蜂窝接收约 173 KB，Wi-Fi 和 VPN 均为 0，
+  两条疑似音视频的 `8082` 连接使用蜂窝本地地址。另一次 73 秒观察只播放了 4.2 秒。当前环境没有
+  ADB 设备，以上是用户提供的应用级观测，未独立获取套接字创建时间或逐连接媒体数据。
+- 项目记录的同版本签名包 `61994754c` 与当前 `HEAD` 的 `ExoPlayerPlugin.kt` 完全相同。后续上游
+  `5b35a82b6` 在 `VideoUtils.getCdnUrl` 的两个替换主机分支指定端口 443，不能由 `8082` 推定命中
+  这些分支。该提交不处理默认网络切换。应用代码未发现强制绑定蜂窝网络的逻辑。
+- 优先排查本地 Media3 在默认网络变化后沿用仍有数据的旧请求。系统默认网络与该应用实际路由、
+  旧连接与切网后新建连接需分开验证。待真机对照应用默认网络、音视频连接建立时间和各网卡流量，
+  同机同视频、同画质和同 CDN 设置下对比 Media3 与 mpv 双向切网、缓冲和重载。尚不能认定为
+  ExoPlayer 内核独有故障，蜂窝链路或 CDN 低速原因也未定。三类本地功能的其余真机验收缺口见下节。
 
 ## 同步上游 11 个提交（2026-12-27）
 

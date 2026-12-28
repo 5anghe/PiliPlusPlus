@@ -49,6 +49,7 @@ import 'package:PiliPlus/pages/video/post_panel/view.dart';
 import 'package:PiliPlus/pages/video/send_danmaku/view.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
+import 'package:PiliPlus/plugin/pl_player/models/playback_url_refresh.dart';
 import 'package:PiliPlus/plugin/pl_player/models/heart_beat_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/subtitle_source.dart';
@@ -134,8 +135,9 @@ class VideoDetailController extends GetxController
   double get uiScale => plPlayerController.uiScale;
 
   late VideoItem firstVideo;
-  String? videoUrl;
-  String? audioUrl;
+  NetworkSource? _networkSource;
+  String? get videoUrl => _networkSource?.videoSource;
+  String? get audioUrl => _networkSource?.audioSource;
   Duration? defaultST;
   Duration? playedTime;
   String playedTimePos(bool hasParams) {
@@ -723,20 +725,31 @@ class VideoDetailController extends GetxController
       ..buffered.value = 0;
 
     firstVideo = findVideoByQa(currentVideoQa.code, setCodecs: true);
-    videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
-
-    /// 根据currentAudioQa 重新设置audioUrl
-    if (currentAudioQa != null) {
-      final firstAudio = data.dash!.audio!.firstWhere(
+    final audioList = data.dash!.audio;
+    AudioItem? firstAudio;
+    if (currentAudioQa != null && audioList != null && audioList.isNotEmpty) {
+      firstAudio = audioList.firstWhere(
         (i) => i.id == currentAudioQa!.code,
-        orElse: () => data.dash!.audio!.first,
+        orElse: () => audioList.first,
       );
-      audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
     }
+    _networkSource = _dashSource(firstAudio);
 
     playerInit(autoplay: playWhenReady);
   }
 
+  NetworkSource _dashSource(AudioItem? audio) => NetworkSource.fromPlayUrls(
+    video: firstVideo.playUrls,
+    audio: audio?.playUrls,
+    bitrate: (firstVideo.bandWidth ?? 0) + (audio?.bandWidth ?? 0),
+    refresh: videoUrlRefresh(
+      fetch: _getVideoUrl,
+      quality: firstVideo.id,
+      codecs: firstVideo.codecs,
+      audioId: audio?.id,
+      dash: true,
+    ),
+  );
   Future<void>? initPlayerIfNeeded(
     bool autoFullScreenFlag, {
     bool? autoplay,
@@ -762,9 +775,7 @@ class VideoDetailController extends GetxController
     if (seek == .zero) seek = null;
     seek ??= getFirstSegment();
     await plPlayerController.setDataSource(
-      isFileSource
-          ? FileSource.fromEntry(entry)
-          : NetworkSource(videoSource: videoUrl!, audioSource: audioUrl),
+      isFileSource ? FileSource.fromEntry(entry) : _networkSource!,
       seekTo: seek,
       duration: data.timeLength == null
           ? null
@@ -822,17 +833,26 @@ class VideoDetailController extends GetxController
     queryVideoUrl(fromReset: true);
   }
 
-  Future<LoadingState<PlayUrlModel>> _getVideoUrl(int quality) {
-    return VideoHttp.videoUrl(
-      cid: cid.value,
+  Future<LoadingState<PlayUrlModel>> Function(int) get _getVideoUrl {
+    // Capture only the request inputs so a retained player never holds the page.
+    final cid = this.cid.value;
+    final bvid = this.bvid;
+    final epId = this.epId;
+    final seasonId = this.seasonId;
+    final tryLook = plPlayerController.tryLook;
+    final type = _actualVideoType ?? videoType;
+    final language = currLang.value;
+    final voiceBalance = plPlayerController.enableAudioNormalization;
+    return (quality) => VideoHttp.videoUrl(
+      cid: cid,
       bvid: bvid,
       qn: quality,
       epid: epId,
       seasonId: seasonId,
-      tryLook: plPlayerController.tryLook,
-      videoType: _actualVideoType ?? videoType,
-      language: currLang.value,
-      voiceBalance: plPlayerController.enableAudioNormalization,
+      tryLook: tryLook,
+      videoType: type,
+      language: language,
+      voiceBalance: voiceBalance,
     );
   }
 
@@ -951,12 +971,22 @@ class VideoDetailController extends GetxController
               final video = VideoUtils.getCdnUrl(i.playUrls);
               sb.write('%${video.length}%$video,length=${i.length! / 1000};');
             }
-            videoUrl = sb.toString();
+            _networkSource = NetworkSource(
+              videoSource: sb.toString(),
+              audioSource: '',
+            );
           } else {
-            videoUrl = VideoUtils.getCdnUrl(durl.single.playUrls);
+            _networkSource = NetworkSource.fromPlayUrls(
+              refresh: videoUrlRefresh(
+                fetch: _getVideoUrl,
+                quality: data.quality!,
+                codecs: null,
+                audioId: null,
+                dash: false,
+              ),
+              video: durl.single.playUrls,
+            );
           }
-
-          audioUrl = '';
 
           // 实际为FLV/MP4格式，但已被淘汰，这里仅做兜底处理
           final videoQuality = VideoQuality.fromFormat(
@@ -1020,7 +1050,6 @@ class VideoDetailController extends GetxController
       currentDecodeFormats = targetDecode;
       currentVideoQa.value = VideoQuality.fromCode(targetQuality);
       _setVideoHeight();
-      videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
 
       AudioItem? firstAudio;
       final audioList = dash.audio;
@@ -1029,11 +1058,9 @@ class VideoDetailController extends GetxController
           audioList,
           plPlayerController.cacheAudioQa,
         );
-        audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
         currentAudioQa = AudioQuality.fromCode(firstAudio.id);
-      } else {
-        audioUrl = '';
       }
+      _networkSource = _dashSource(firstAudio);
       if (initializePlayer) {
         await initPlayerIfNeeded(
           autoFullScreenFlag,
@@ -1337,8 +1364,7 @@ class VideoDetailController extends GetxController
 
     playedTime = null;
     defaultST = null;
-    videoUrl = null;
-    audioUrl = null;
+    _networkSource = null;
 
     // danmaku
     savedDanmaku = null;
@@ -1631,8 +1657,10 @@ class VideoDetailController extends GetxController
           TextButton(
             onPressed: () {
               Get.back();
-              this.videoUrl = videoUrl;
-              this.audioUrl = audioUrl;
+              _networkSource = NetworkSource(
+                videoSource: videoUrl,
+                audioSource: audioUrl,
+              );
               playerInit();
             },
             child: const Text('确定'),

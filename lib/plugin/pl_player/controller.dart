@@ -1,4 +1,4 @@
-import 'dart:async' show StreamSubscription, Timer;
+import 'dart:async' show StreamSubscription, Timer, unawaited;
 import 'dart:convert' show ascii, utf8;
 import 'dart:io' show Platform;
 import 'dart:math' show max, min;
@@ -1487,9 +1487,14 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }) {
     _exoSoftwareFallbackAttempted = false;
     final audio = dataSource.audioSource;
+    final network = dataSource is NetworkSource ? dataSource : null;
     return _exoPlayerController!.open(
       videoUrl: dataSource.videoSource,
       audioUrl: audio,
+      videoFallbackUrls: network?.videoFallbackUrls ?? const [],
+      audioFallbackUrls: network?.audioFallbackUrls ?? const [],
+      refreshSource: network?.refresh,
+      bitrate: network?.bitrate,
       headers: const {
         'User-Agent': BrowserUa.pc,
         'Referer': HttpString.baseUrl,
@@ -1709,6 +1714,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             position: retryPosition,
             playWhenReady: retryPlayWhenReady,
             forceSoftwareVideo: isSoftwareFallbackRetry,
+            lastAttempt: attempt >= retryLimit,
           );
         } catch (error, stackTrace) {
           _finishExoFailure(
@@ -1744,6 +1750,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   void _finishExoFailure(ExoPlayerPlaybackFailure failure) {
     _exoRetryTimer?.cancel();
     _exoRetryTimer = null;
+    if (failure.recoverable && dataSource is NetworkSource) {
+      // Network validation can arrive after Flutter has relinquished audio focus.
+      unawaited(_exoPlayerController?.pause());
+    }
     _syncAutoEnterPip(false);
     _stopWakeLockTimer();
     WakelockPlus.disable();
@@ -1972,6 +1982,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     danmakuController?.clear();
     try {
       if (useExoPlayer) {
+        if (_exoRetryTimer != null && !_exoSoftwareFallbackAttempted) {
+          _cancelExoRetry(resetAttempts: true);
+        }
         await _exoPlayerController?.seek(position);
       } else {
         await _videoPlayerController?.seek(position);

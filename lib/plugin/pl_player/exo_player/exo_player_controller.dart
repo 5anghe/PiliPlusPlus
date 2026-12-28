@@ -1,8 +1,10 @@
 import 'dart:async';
 
 import 'package:PiliPlus/plugin/pl_player/exo_player/exo_subtitle_cue.dart';
+import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/exo_player_failure.dart';
 import 'package:PiliPlus/plugin/pl_player/models/player_media_track.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 class ExoPlayerEvent {
@@ -146,6 +148,7 @@ class ExoPlayerController {
   final StreamController<ExoPlayerEvent> _controller =
       StreamController<ExoPlayerEvent>.broadcast();
   int _generation = 0;
+  Future<NetworkSource?> Function()? _refreshSource;
   int? _readyGeneration;
   bool _playWhenReady = false;
 
@@ -203,6 +206,11 @@ class ExoPlayerController {
             return;
           }
           player._generation = next.generation;
+          if (next.type == 'refreshUrls') {
+            final token = (event['token'] as num).toInt();
+            unawaited(player._resolvePlaybackUrls(next.generation, token));
+            return;
+          }
           if (event.containsKey('ready')) {
             player._readyGeneration = next.ready ? next.generation : null;
           }
@@ -280,9 +288,51 @@ class ExoPlayerController {
     return player;
   }
 
+  Future<void> _resolvePlaybackUrls(int generation, int token) async {
+    NetworkSource? source;
+    try {
+      source = await _refreshSource?.call().timeout(
+        const Duration(seconds: 12),
+      );
+    } catch (error) {
+      // The native session reports an empty result as a terminal network failure.
+      debugPrint(
+        'Media3 URL refresh failed ($id/$generation): ${error.runtimeType}',
+      );
+    }
+    if (generation != _generation) return;
+    try {
+      await _methods.invokeMethod<void>('resolvePlaybackUrls', {
+        'id': id,
+        'generation': generation,
+        'token': token,
+        if (source != null) ...{
+          'videoUrl': source.videoSource,
+          'audioUrl': source.audioSource,
+          'videoFallbackUrls': source.videoFallbackUrls,
+          'audioFallbackUrls': source.audioFallbackUrls,
+        },
+      });
+    } on PlatformException catch (error) {
+      if (generation != _generation) return;
+      FlutterError.reportError(
+        FlutterErrorDetails(
+          exception: error,
+          context: ErrorDescription(
+            'resolving playback URLs ($id/$generation)',
+          ),
+        ),
+      );
+    }
+  }
+
   Future<void> open({
     required String videoUrl,
     String? audioUrl,
+    List<String> videoFallbackUrls = const [],
+    List<String> audioFallbackUrls = const [],
+    Future<NetworkSource?> Function()? refreshSource,
+    int? bitrate,
     required Map<String, String> headers,
     int? expectedWidth,
     int? expectedHeight,
@@ -293,12 +343,17 @@ class ExoPlayerController {
     Map<String, Object>? audioNormalization,
   }) {
     final generation = ++_generation;
+    _refreshSource = refreshSource;
     _playWhenReady = playWhenReady;
     return _methods.invokeMethod<void>('open', {
       'id': id,
       'generation': generation,
       'videoUrl': videoUrl,
       'audioUrl': audioUrl,
+      if (videoFallbackUrls.isNotEmpty) 'videoFallbackUrls': videoFallbackUrls,
+      if (audioUrl?.isNotEmpty == true && audioFallbackUrls.isNotEmpty)
+        'audioFallbackUrls': audioFallbackUrls,
+      'bitrate': ?bitrate,
       'headers': headers,
       'expectedWidth': expectedWidth,
       'expectedHeight': expectedHeight,
@@ -324,6 +379,7 @@ class ExoPlayerController {
     required Duration position,
     required bool playWhenReady,
     bool forceSoftwareVideo = false,
+    bool lastAttempt = false,
   }) {
     _playWhenReady = playWhenReady;
     return _methods.invokeMethod<void>('retry', {
@@ -331,6 +387,8 @@ class ExoPlayerController {
       'positionMs': position.inMilliseconds,
       'playWhenReady': playWhenReady,
       'forceSoftwareVideo': forceSoftwareVideo,
+      'generation': _generation,
+      'lastAttempt': lastAttempt,
     });
   }
 
@@ -433,6 +491,8 @@ class ExoPlayerController {
       _methods.invokeMethod<void>(method, {'id': id});
 
   Future<void> dispose() async {
+    _generation++;
+    _refreshSource = null;
     await _subscription?.cancel();
     await _methods.invokeMethod<void>('dispose', {'id': id});
     await _controller.close();

@@ -28,6 +28,7 @@ import 'package:PiliPlus/pages/fans_medal/controller.dart';
 import 'package:PiliPlus/pages/live_room/send_danmaku/view.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
+import 'package:PiliPlus/plugin/pl_player/models/playback_url_refresh.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
 import 'package:PiliPlus/services/logger.dart' show logger;
 import 'package:PiliPlus/services/service_locator.dart';
@@ -49,7 +50,6 @@ import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/theme_utils.dart';
 import 'package:PiliPlus/utils/utils.dart';
-import 'package:PiliPlus/utils/video_utils.dart';
 import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:collection/collection.dart';
 import 'package:easy_debounce/easy_throttle.dart';
@@ -126,7 +126,7 @@ class LiveRoomController extends GetxController
       return null;
     }
     return plPlayerController.setDataSource(
-      NetworkSource(videoSource: videoUrl!, audioSource: null),
+      _liveSource,
       isLive: true,
       autoplay: autoplay,
       isVertical: isVertical.value,
@@ -186,6 +186,7 @@ class LiveRoomController extends GetxController
     }
   }
 
+  late NetworkSource _liveSource;
   late List<Stream> stream;
   int streamIndex = 0;
   int formatIndex = 0;
@@ -240,7 +241,19 @@ class LiveRoomController extends GetxController
     acceptQnList = item.acceptQn;
     // 以服务端返回的码率为准
     currentQn.value = item.currentQn;
-    videoUrl = VideoUtils.getLiveCdnUrl(item, index: liveUrlIndex);
+    _liveSource = liveSource(
+      item,
+      liveUrlIndex,
+      refresh: liveUrlRefresh(
+        roomId: roomId,
+        onlyAudio: plPlayerController.onlyPlayAudio.value,
+        stream: stream.getOrFirst(streamIndex),
+        formatIndex: formatIndex,
+        item: item,
+        index: liveUrlIndex,
+      ),
+    );
+    videoUrl = _liveSource.videoSource;
     return playerInit(
       autoplay: autoplay ?? !isLoaded.value || plPlayerController.playWhenReady,
     )?.whenComplete(_startSizeSub);
