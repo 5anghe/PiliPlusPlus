@@ -1,51 +1,92 @@
 package com.example.piliplus
 
+import androidx.media3.common.C
+import androidx.media3.common.Timeline
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.LoadControl
+import androidx.media3.exoplayer.trackselection.ExoTrackSelection
+import androidx.media3.exoplayer.upstream.DefaultAllocator
+
 internal data class Media3BufferPolicy(
     val targetBufferBytes: Int,
+    val localTargetBufferBytes: Int,
+    val replayBufferBytes: Int,
     val minBufferMs: Int,
     val maxBufferMs: Int,
     val bufferForPlaybackMs: Int,
     val bufferForPlaybackAfterRebufferMs: Int,
-    val backBufferDurationMs: Int,
-)
+) {
+    fun replayBudgetFor(isLive: Boolean, scheme: String?, contentType: Int): Int =
+        if (!isLive && isHttp(scheme) && contentType == C.CONTENT_TYPE_OTHER) replayBufferBytes else 0
+}
 
-/**
- * Maps the shared VOD and live preferences onto a self-consistent Media3 load policy.
- *
- * Media3 evaluates the byte budget against the allocator total, which also
- * covers retained back-buffer samples, so a back buffer sharing the forward
- * budget can starve loading while playback is still consuming media. The
- * forward duration therefore owns the buffering target and the back buffer is
- * disabled, mirroring mpv's separate forward and backward byte budgets.
- *
- * Playback start thresholds stay at Media3's documented defaults so a rebuffer
- * resumes as soon as a small amount of media is available instead of stalling
- * at a threshold the byte budget may never let the loader reach.
- *
- * Live duration is supplied separately from VOD. A non-positive live duration
- * has no time cap; the byte budget still bounds forward buffering.
- */
 internal fun resolveMedia3BufferPolicy(
     targetBufferBytes: Int,
     bufferDurationMs: Int,
     isLive: Boolean,
+    maxHeapBytes: Long = Runtime.getRuntime().maxMemory(),
 ): Media3BufferPolicy {
     val maximumMs = if (isLive && bufferDurationMs <= 0) {
         Int.MAX_VALUE
     } else {
         bufferDurationMs.coerceAtLeast(MIN_MEDIA3_BUFFER_DURATION_MS)
     }
+    val configuredBytes = targetBufferBytes.coerceAtLeast(C.DEFAULT_BUFFER_SEGMENT_SIZE)
+    // A custom value can be much larger than Android's per-process Java heap.
+    // Reserve at most one twelfth per online VOD pool, leaving room for playback and UI.
+    val vodBytes = minOf(configuredBytes.toLong(), (maxHeapBytes / 12)
+        .coerceAtLeast(C.DEFAULT_BUFFER_SEGMENT_SIZE.toLong())).toInt()
+    val localBytes = if (isLive) configuredBytes else {
+        (targetBufferBytes.toLong() * 2).coerceIn(
+            C.DEFAULT_BUFFER_SEGMENT_SIZE.toLong(), Int.MAX_VALUE.toLong(),
+        ).toInt()
+    }
     return Media3BufferPolicy(
-        targetBufferBytes = targetBufferBytes.coerceAtLeast(MIN_MEDIA3_TARGET_BUFFER_BYTES),
+        targetBufferBytes = if (isLive) configuredBytes else vodBytes,
+        localTargetBufferBytes = localBytes,
+        replayBufferBytes = if (isLive) 0 else vodBytes,
         minBufferMs = maximumMs,
         maxBufferMs = maximumMs,
-        bufferForPlaybackMs = minOf(DEFAULT_MEDIA3_PLAYBACK_MS, maximumMs),
-        bufferForPlaybackAfterRebufferMs = minOf(DEFAULT_MEDIA3_REBUFFER_MS, maximumMs),
-        backBufferDurationMs = 0,
+        bufferForPlaybackMs = minOf(DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS, maximumMs),
+        bufferForPlaybackAfterRebufferMs = minOf(
+            DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS, maximumMs,
+        ),
     )
 }
 
-private const val MIN_MEDIA3_TARGET_BUFFER_BYTES = 64 * 1024
+/** Keeps the existing local-file target even when a session switches source type. */
+internal class Media3LoadControl(private val policy: Media3BufferPolicy) : DefaultLoadControl(
+    DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
+    policy.minBufferMs,
+    DEFAULT_MIN_BUFFER_FOR_LOCAL_PLAYBACK_MS,
+    policy.maxBufferMs,
+    DEFAULT_MAX_BUFFER_FOR_LOCAL_PLAYBACK_MS,
+    policy.bufferForPlaybackMs,
+    DEFAULT_BUFFER_FOR_PLAYBACK_FOR_LOCAL_PLAYBACK_MS,
+    policy.bufferForPlaybackAfterRebufferMs,
+    DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_FOR_LOCAL_PLAYBACK_MS,
+    C.LENGTH_UNSET,
+    false,
+    DEFAULT_PRIORITIZE_TIME_OVER_SIZE_THRESHOLDS_FOR_LOCAL_PLAYBACK,
+    0,
+    false,
+    emptyMap(),
+) {
+    private val period = Timeline.Period()
+    private val window = Timeline.Window()
+
+    override fun calculateTargetBufferBytes(
+        parameters: LoadControl.Parameters,
+        trackSelectionArray: Array<out ExoTrackSelection?>,
+    ): Int {
+        val timeline = parameters.timeline
+        val windowIndex = timeline.getPeriodByUid(parameters.mediaPeriodId.periodUid, period).windowIndex
+        val uri = timeline.getWindow(windowIndex, window).mediaItem.localConfiguration?.uri
+        return if (isHttp(uri?.scheme)) policy.targetBufferBytes else policy.localTargetBufferBytes
+    }
+}
+
+private fun isHttp(scheme: String?): Boolean =
+    scheme.equals("http", ignoreCase = true) || scheme.equals("https", ignoreCase = true)
+
 private const val MIN_MEDIA3_BUFFER_DURATION_MS = 500
-private const val DEFAULT_MEDIA3_PLAYBACK_MS = 1000
-private const val DEFAULT_MEDIA3_REBUFFER_MS = 2000

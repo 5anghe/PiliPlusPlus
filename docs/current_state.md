@@ -6,6 +6,17 @@
 > Git、源码和构建产物；结束任务前更新。长期规则见 `AGENTS.md`，ExoPlayer 详细兼容
 > 记录见 `docs/android_exoplayer.md`。
 
+## Android 构建机内存优化（2026-12-28）
+
+- 播放器改动已在 `a329402d3` 推送至 `origin/main`。本批只记录构建机维护结果，未改应用源码、
+  项目级 Gradle 设置或 CI。以下配置仅在本机生效，其他构建环境不会随 Git 同步继承。
+- 本机 Android 构建使用的 `$GRADLE_USER_HOME/gradle.properties` 已将 Gradle 与 Kotlin 守护进程的
+  空闲超时分别设为 15 分钟和 10 分钟。每次 Gradle 构建最多使用 2 个工作线程，关闭项目并行构建。
+  离线执行 `:app:compileDebugKotlin --rerun` 通过，已从日志和进程参数核对这些设置。
+- 已停止空闲编译服务和失去上级的旧子任务，验证编译结束后也已关闭相应守护进程。主机可用内存
+  从约 9.57 GiB 增至 14.01 GiB。4 GiB Swap 已启用并配置为开机自动启用，未重启验证。
+  未部署自动终止子任务的服务。若任务异常中断，仍需核对任务状态和进程归属后再清理。
+
 ## Media3 切网续传、低速恢复与备用地址（2026-12-28，待真机验证）
 
 - 在 `main` / `origin/main` 的 `985d55196` 上接续上次中断的工作。五个子会话分别实现续传、
@@ -858,6 +869,35 @@ ADB 未发现已连接设备。需复核点播、直播、独立音频和切源�
 - 本批未执行真机回归。修复效果必须在 Android 真机上按以下场景确认后才能视为完成：高码率
   点播长时间播放时缓冲条是否持续推进、弱网卡顿后是否在约 2 s 内恢复、起播耗时、4K/HDR
   内存占用，以及直播、独立音频、本地文件与换源未受影响。
+
+## 任务 01 · Android 点播双向缓冲（2026-12-29）
+
+- 基线 `main@d9f87944687bc1b6fe3fc31c31d9de222e8e8766`。实现和自测只在 `kettu/01`
+  独立工作树。复用同一组设置，默认前后各 4 MiB，前向 16 秒。mpv 保留既有双字节预算和倍速换算。
+- Media3 1.10.1 前向使用原生样本队列，原生时间后缓冲保持 0。在线渐进式点播视频和独立音频
+  使用会话内 HTTP 字节回读。历史与预读暂存各受同一预算约束，按解封装器 seek map 估算的
+  播放字节位置推进。两个轨道共用预算，各自隔离字节范围。在线 Media3 的每份预算取设置值和
+  Java 堆上限十二分之一的较小值，再施加 64 KiB 最低值。后向页数组与暂存页数组总和严格
+  不超过两份预算，前向样本分配以一份预算为目标。实际回跳范围取决于关键帧、码率和读入范围。
+- 直播、小窗会话复用和本地离线播放走原有路径。切源、网络恢复重建 Source 或释放时清空旧缓存。
+  原请求内断点续传继续由底层 HTTP 处理。没有磁盘或跨会话缓存。
+- 离线依赖解析和 `dart format --output=none --set-exit-if-changed lib test` 通过。
+  `dart analyze` 无 error 或 warning，74 条 info。`flutter test --no-pub --reporter expanded`
+  通过 152/152，含设置对话框输入并持久化小数。`./gradlew :app:testDebugUnitTest --offline
+  --no-daemon --max-workers=2` 通过 87/87。回环 HTTP 自测验证缓存前缀无需开连接、首个
+  缺口从准确字节偏移请求 Range、响应标识变化后当前 Source 停止拼接。日志、HTTP 实验源码和
+  复核材料位于 `/tmp/pili-buffer-01/`。
+- arm64 Release 验证构建通过。命令为 `./gradlew :app:assembleRelease --offline --no-daemon
+  --max-workers=2 -Psplit-per-abi=true -Ptarget-platform=android-arm64 -Ptarget=lib/main.dart`。
+  2026-12-29 07:51:00 UTC 产物在工作树内
+  `build/app/outputs/flutter-apk/pili++-2.2.1-2026122201-arm64-v8a-release-check.apk`。
+  核验 `com.shudo.plusplus`、应用名 `pili++`、`2.2.1+2026122201`、`arm64-v8a`，Android Debug
+  证书的 APK v2 签名验证通过。SHA-256 为
+  `f4fe93945c8f6b7be6e43ee9159e6d1a8fb9c91f77e2bf5e5cc5aa5b62d52ec7`。
+  这是本地验证产物，审批、独立审查、安装和真机验收均待后续。
+- 待真机确认高码率和弱网持续推进、回跳诊断 `replayRead` 增长、超出缓存后发起 Range、分离音视频、
+  独立音频、直播、本地文件、切网和快速切源，以及 Samsung Android 16 首帧。上游交叉面集中在设置、
+  点播视频和独立音频接入点，缓存和策略留在独立 Kotlin 模块。
 
 ## 上游同步：已合回本地，真机回归待完成（2026-09-19）
 

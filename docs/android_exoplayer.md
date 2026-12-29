@@ -119,6 +119,52 @@ Every batch requires:
 
 ## Current migration status
 
+### Android on-demand forward buffering and in-session HTTP replay
+
+The shared VOD preferences default to 4 MiB per direction and 16 seconds of
+forward buffering. mpv keeps its two demuxer byte limits and speed-scaled time.
+Media3 detail video keeps its existing speed conversion at player creation, and
+standalone audio keeps the configured duration it previously used. Both use the
+same persisted preferences. Media3 streaming uses a 500 ms time floor and a
+64 KiB minimum forward byte target. Large online VOD settings are capped at one
+twelfth of the Android Java heap per pool. The forward byte count is an
+allocator target checked during loading, so an in-flight read and sample
+assembly can exceed it temporarily. The progressive VOD loading check interval is
+at most 256 KiB, checked between extractor reads.
+
+Media3 1.10.1 checks the combined sample allocator against its byte target and
+its native back-buffer API only accepts a duration. The native back buffer stays
+at zero. HTTP progressive VOD (including Bilibili's separate progressive audio
+and video tracks and standalone audio) has a separate in-memory cache for
+already-read HTTP payload. The tracks share one replay budget and have isolated
+byte offsets. A second pool of the same size stages read-ahead, so prefetched
+bytes cannot evict the history pool directly. The extractor seek map estimates
+the byte offset of the current playhead and lets pages move into history as
+playback advances. Pages are allocated on demand, evicted by recent access and
+have up to 16 KiB of payload each. Both pools and recycled arrays combined have
+at most twice the per-direction budget in byte arrays. Page alignment can reduce
+usable payload. Metadata and native/decoder allocations are outside that bound.
+
+On a seek, Media3 can reread a retained range without opening HTTP for that
+prefix. If more bytes are needed, it opens the original source at the first
+miss using the existing network recovery path. The seek map and extractor
+choose the offset, which can precede the requested time. The retained bytes
+include extractor read-ahead, so there is no guaranteed number of seconds
+behind the playhead. Adaptive manifests, unknown-length or encoded responses,
+ICY streams, live streams, and local/offline files bypass replay. A source
+replacement, recovery that prepares a new source, or disposal releases the
+old pages and rejects late writes to that cache. In-place HTTP resume remains
+below the replay layer. Replay has no disk storage or cross-session state.
+
+Player information reports `buffer=vod-byte-replay`, `forwardTarget`,
+`nativeBackBuffer=0 ms`, `replayBudget`, `replayHistory`, `replayStaging`, `replayPooled` and cumulative
+`replayRead` in bytes for the current source. Device acceptance should check a
+short backward seek that increases `replayRead`, a seek outside the retained
+range, and playback progress with a full replay cache on high-bitrate VOD and a
+weak network. Repeat with non-default settings, standalone audio, split A/V,
+network recovery, rapid switching, local playback and live. The prior device
+acceptance criteria for decoder selection and first frame still apply.
+
 ### 2026-11-04 upstream sync: independent live buffering (device acceptance pending)
 
 The sync through upstream `3e2ef60` retains the shared Media3 controls, Texture
