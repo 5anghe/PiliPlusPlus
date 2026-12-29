@@ -38,6 +38,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.Util
 import androidx.media3.common.text.HorizontalTextInVerticalContextSpan
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
@@ -54,6 +55,8 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaExtractor
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.effect.LanczosResample
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -135,7 +138,7 @@ private class ExoPlayerManager(
                                 decoderMode = call.argument<String>("decoderMode") ?: "auto-safe",
                                 targetBufferBytes =
                                     call.argument<Number>("targetBufferBytes")?.toLong()
-                                        ?.coerceIn(MIN_TARGET_BUFFER_BYTES, Int.MAX_VALUE.toLong())
+                                        ?.coerceIn(1L, Int.MAX_VALUE.toLong())
                                         ?.toInt()
                                         ?: DEFAULT_TARGET_BUFFER_BYTES,
                                 bufferDurationMs =
@@ -375,6 +378,7 @@ private class ExoPlayerSession(
     private val animatedWebpTasks = ConcurrentHashMap<Long, AnimatedWebpCapture>()
     private val disposed = AtomicBoolean(false)
     private var recovery: Media3NetworkRecovery? = null
+    private var vodReplay: Media3VodReplayBuffer? = null
     private val networkObserver = Media3NetworkObserver(context, mainHandler) { boundaryNs ->
         val state = player.playbackState
         if (state != Player.STATE_ENDED &&
@@ -623,6 +627,8 @@ private class ExoPlayerSession(
 
     private fun prepareMedia(positionMs: Long, playWhenReady: Boolean) {
         val request = mediaRequest ?: return
+        vodReplay?.close()
+        vodReplay = null
         applicationSubtitles.invalidateClock()
         val httpFactory = DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
@@ -644,17 +650,31 @@ private class ExoPlayerSession(
                 )
             }
         }
-        val dataSourceFactory = DefaultDataSource.Factory(context, factory)
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
 
         fun source(url: String): MediaSource {
             val uri = resolveMediaUri(url)
+            val replayBudget = configuration.bufferPolicy.replayBudgetFor(
+                request.isLive, uri.scheme, Util.inferContentType(uri),
+            )
             val item = MediaItem.Builder().setUri(uri).apply {
                 if (request.isLive) {
                     setLiveConfiguration(MediaItem.LiveConfiguration.Builder().build())
                 }
             }.build()
-            return mediaSourceFactory.createMediaSource(item)
+            if (replayBudget == 0) {
+                return DefaultMediaSourceFactory(DefaultDataSource.Factory(context, factory))
+                    .createMediaSource(item)
+            }
+            val buffer = vodReplay ?: Media3VodReplayBuffer(replayBudget).also {
+                it.playbackPositionUs = Util.msToUs(positionMs.coerceAtLeast(0))
+                vodReplay = it
+            }
+            val resource = Media3VodReplayResource(buffer)
+            return ProgressiveMediaSource.Factory(
+                DataSource.Factory { Media3VodReplayDataSource(factory.createDataSource(), resource) },
+                ProgressiveMediaExtractor.Factory { resource.extractor() },
+            ).setContinueLoadingCheckIntervalBytes(minOf(replayBudget, 256 * 1024))
+                .createMediaSource(item)
         }
 
         val videoSource = source(request.videoUrl)
@@ -1170,6 +1190,7 @@ private class ExoPlayerSession(
     }
 
     fun emitState() {
+        vodReplay?.playbackPositionUs = Util.msToUs(player.currentPosition.coerceAtLeast(0))
         sendEvent(
             baseEvent("state") + mapOf(
                 "playing" to player.isPlaying,
@@ -1191,7 +1212,9 @@ private class ExoPlayerSession(
                 "audioDecoder" to audioDecoder,
                 "firstVideoFrameRendered" to firstVideoFrameRendered,
                 "mediaDescription" to mediaRequest?.description,
-                "playbackConfiguration" to configuration.description(softwareVideoFallback),
+                "playbackConfiguration" to configuration.description(
+                    softwareVideoFallback, mediaRequest?.urls?.online, vodReplay,
+                ),
                 "audioNormalization" to mediaRequest?.audioNormalization?.filter,
                 "superResolution" to superResolutionDescription,
             ),
@@ -1263,6 +1286,8 @@ private class ExoPlayerSession(
         networkObserver.stop()
         recovery?.close()
         recovery = null
+        vodReplay?.close()
+        vodReplay = null
         applicationSubtitles.dispose()
         subtitleCueSequence.incrementAndGet()
         subtitleEncoder.shutdownNow()
@@ -1664,54 +1689,40 @@ private data class Media3PlaybackConfiguration(
     val effectiveHardwareDecoding: Boolean
         get() = decoderResolution.useHardwareDecoder
 
-    fun description(softwareVideoFallback: Boolean = false): String = buildString {
-        append("decoder=")
-        append(
-            if (effectiveHardwareDecoding && !softwareVideoFallback) "hardware" else "software",
-        )
-        append(", hwdec=")
-        append(decoderResolution.description)
-        append(", decoderFallback=true")
-            val policy = resolveMedia3BufferPolicy(
-                targetBufferBytes,
-                bufferDurationMs,
-                isLive,
-            )
-            append(if (isLive) ", buffer=live-custom-safe" else ", buffer=custom-safe")
-            append(", targetBuffer=")
-            append(
-                String.format(java.util.Locale.US, "%.2f", policy.targetBufferBytes / 1048576.0),
-            )
-            append(" MiB, minBuffer=")
-            append(policy.minBufferMs)
-            append(" ms, maxBuffer=")
-            append(policy.maxBufferMs)
-            append(" ms, startPlayback=")
-            append(policy.bufferForPlaybackMs)
-            append(" ms, resumePlayback=")
-            append(policy.bufferForPlaybackAfterRebufferMs)
-            append(" ms, backBuffer=")
-            append(policy.backBufferDurationMs)
-            append(" ms, timePriority=false")
-        }
+    val bufferPolicy = resolveMedia3BufferPolicy(targetBufferBytes, bufferDurationMs, isLive)
 
-    fun createLoadControl(): DefaultLoadControl {
-        val policy = resolveMedia3BufferPolicy(targetBufferBytes, bufferDurationMs, isLive)
-        return DefaultLoadControl.Builder()
-            .setBufferDurationsMsForStreaming(
-                policy.minBufferMs,
-                policy.maxBufferMs,
-                policy.bufferForPlaybackMs,
-                policy.bufferForPlaybackAfterRebufferMs,
-            )
-            .setTargetBufferBytes(policy.targetBufferBytes)
-            .setPrioritizeTimeOverSizeThresholdsForStreaming(false)
-            .setBackBuffer(policy.backBufferDurationMs, false)
-            .build()
+    fun description(
+        softwareVideoFallback: Boolean,
+        online: Boolean?,
+        replay: Media3VodReplayBuffer?,
+    ): String = buildString {
+        append("decoder=")
+        append(if (effectiveHardwareDecoding && !softwareVideoFallback) "hardware" else "software")
+        append(", hwdec=${decoderResolution.description}, decoderFallback=true")
+        val local = online == false
+        val policy = bufferPolicy
+        val forwardBytes = if (local) policy.localTargetBufferBytes else policy.targetBufferBytes
+        append(", buffer=")
+        append(when {
+            isLive -> "live-custom-safe"
+            local -> "local"
+            replay != null -> "vod-byte-replay"
+            else -> "custom-safe"
+        })
+        append(", forwardTarget=$forwardBytes bytes")
+        append(", maxBuffer=${if (local) DefaultLoadControl.DEFAULT_MAX_BUFFER_FOR_LOCAL_PLAYBACK_MS else policy.maxBufferMs} ms")
+        append(", nativeBackBuffer=0 ms")
+        if (replay != null) {
+            val snapshot = replay.snapshot()
+            append(", replayBudget=${replay.budgetBytes} bytes, replayHistory=${snapshot.historyBytes} bytes")
+            append(", replayStaging=${snapshot.stagingBytes} bytes, replayPooled=${snapshot.pooledBytes} bytes")
+            append(", replayRead=${snapshot.readBytes} bytes")
+        }
     }
+
+    fun createLoadControl(): DefaultLoadControl = Media3LoadControl(bufferPolicy)
 }
 
-private const val MIN_TARGET_BUFFER_BYTES = 64L * 1024L
 private const val DEFAULT_TARGET_BUFFER_BYTES = 4 * 1024 * 1024
 private const val MIN_BUFFER_DURATION_MS = 500L
 private const val DEFAULT_BUFFER_DURATION_MS = 16000

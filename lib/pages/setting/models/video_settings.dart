@@ -8,13 +8,13 @@ import 'package:PiliPlus/pages/setting/widgets/ordered_multi_select_dialog.dart'
 import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
 import 'package:PiliPlus/plugin/pl_player/models/audio_output_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/hwdec_type.dart';
-import 'package:PiliPlus/utils/filtering_text.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/video_utils.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show FilteringTextInputFormatter;
+import 'package:flutter/services.dart'
+    show FilteringTextInputFormatter, TextInputFormatter;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 import 'package:material_design_icons_flutter/material_design_icons_flutter.dart';
@@ -155,14 +155,14 @@ List<SettingsModel> get videoSettings => [
     title: '缓冲大小',
     leading: const Icon(Icons.storage_outlined),
     getSubtitle: () =>
-        '当前：${Pref.bufferSize}MB。mpv 使用前向/后向字节缓冲；Media3 点播将约双倍值作为前向内存上限，不再保留后向缓冲。直播流请设置下方的直播缓冲大小。',
+        '当前：${Pref.bufferSize} MiB。mpv 和 Media3 在线点播使用同一个值，前向和后向各有一份预算。Media3 回跳可复用会话中保留的字节，范围随码率和预读变化，过大的设置受应用可用内存限制。重新打开播放器后生效。',
     onTap: _showBufferSizeDialog,
   ),
   NormalModel(
     title: '缓冲时长',
     leading: const Icon(Icons.av_timer),
     getSubtitle: () =>
-        '当前：${Pref.bufferSec}s。Media3 点播以该时长为前向缓冲目标，达到时长或字节上限即停止加载；mpv 对应 --cache-secs，实际缓冲取大小与时长二者的最小值。直播流请设置下方的直播缓冲时长。',
+        '当前：${Pref.bufferSec} s。两种播放器使用同一个前向时长设置，大小与时长共同决定前向缓冲，倍速换算沿用播放器原有规则。Media3 的前向目标至少 0.5 秒，后向按字节保留。直播请使用下方的独立设置。',
     onTap: _showBufferSecDialog,
   ),
   NormalModel(
@@ -521,7 +521,8 @@ void _showDecimalDialog(
   required String? suffix,
   bool allowNonPositive = false,
 }) {
-  String value = (GStorage.setting.get(key) ?? defVal).toString();
+  String value = defVal.toString();
+  final decimal = RegExp(allowNonPositive ? r'^-?\d*\.?\d*$' : r'^\d*\.?\d*$');
   showDialog(
     context: context,
     builder: (context) => AlertDialog(
@@ -529,9 +530,17 @@ void _showDecimalDialog(
       content: TextFormField(
         autofocus: true,
         initialValue: value,
-        keyboardType: const .numberWithOptions(decimal: true),
+        keyboardType: TextInputType.numberWithOptions(
+          decimal: true,
+          signed: allowNonPositive,
+        ),
         onChanged: (val) => value = val,
-        inputFormatters: FilteringText.decimal,
+        inputFormatters: [
+          TextInputFormatter.withFunction(
+            (oldValue, newValue) =>
+                decimal.hasMatch(newValue.text) ? newValue : oldValue,
+          ),
+        ],
         decoration: suffix == null ? null : InputDecoration(suffixText: suffix),
       ),
       actions: [
@@ -572,7 +581,7 @@ void _showBufferSizeDialog(BuildContext context, VoidCallback setState) =>
       key: SettingBoxKey.bufferSize,
       defVal: Pref.bufferSize,
       title: '缓冲大小',
-      suffix: 'MB',
+      suffix: 'MiB',
     );
 
 void _showBufferSecDialog(BuildContext context, VoidCallback setState) =>

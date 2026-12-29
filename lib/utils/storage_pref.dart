@@ -840,19 +840,50 @@ abstract final class Pref {
   static bool get enableLongShowControl =>
       _setting.get(SettingBoxKey.enableLongShowControl, defaultValue: false);
 
-  static double get bufferSize =>
-      _setting.get(SettingBoxKey.bufferSize, defaultValue: 4.0);
+  static double get bufferSize => _bufferValue(SettingBoxKey.bufferSize, 4);
 
-  static double get bufferSec =>
-      _setting.get(SettingBoxKey.bufferSec, defaultValue: 16.0);
+  static double get bufferSec => _bufferValue(SettingBoxKey.bufferSec, 16);
+
+  static double _bufferValue(
+    String key,
+    double fallback, {
+    bool signed = false,
+  }) {
+    final value = _setting.get(key);
+    return value is num && value.isFinite && (signed || value > 0)
+        ? value.toDouble()
+        : fallback;
+  }
+
+  static ({int bytes, int durationMs}) exoBuffer({
+    bool isLive = false,
+    double playbackSpeed = 1,
+  }) {
+    const maxInt = 0x7fffffff;
+    final size = isLive
+        ? (liveBufferSize > 0 ? liveBufferSize : bufferSize * 2)
+        : bufferSize;
+    final seconds = isLive ? liveBufferSec : bufferSec;
+    final speed = playbackSpeed.isFinite && playbackSpeed > 0
+        ? playbackSpeed
+        : 1;
+    return (
+      bytes: (size * 0x100000).clamp(1, maxInt).round(),
+      durationMs: isLive && seconds <= 0
+          ? maxInt
+          : (seconds * speed * Duration.millisecondsPerSecond)
+                .clamp(500, maxInt)
+                .round(),
+    );
+  }
 
   /// 直播流前向缓冲区大小（MB），0 表示跟随 [bufferSize] 的两倍
   static double get liveBufferSize =>
-      _setting.get(SettingBoxKey.liveBufferSize, defaultValue: 0.0);
+      _bufferValue(SettingBoxKey.liveBufferSize, 0, signed: true);
 
   /// 直播流缓冲时长上限（s），0 表示不限制
   static double get liveBufferSec =>
-      _setting.get(SettingBoxKey.liveBufferSec, defaultValue: 0.0);
+      _bufferValue(SettingBoxKey.liveBufferSec, 0, signed: true);
 
   static Map<String, String> initBuffer([double playbackSpeed = 1.0]) {
     final bufSec = Pref.bufferSec * playbackSpeed;

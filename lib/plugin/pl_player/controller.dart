@@ -1354,27 +1354,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   late final buffer = Pref.initBuffer(_playbackSpeed.value);
   late final liveBuffer = Pref.initLiveBuffer();
 
-  int get _exoTargetBufferBytes {
-    final bytes = isLive && Pref.liveBufferSize > 0
-        ? Pref.liveBufferSize * 0x100000
-        : Pref.bufferSize * 0x200000;
-    if (!bytes.isFinite || bytes <= 0) {
-      return isLive ? 8 * 1024 * 1024 : 4 * 1024 * 1024;
-    }
-    return bytes.round().clamp(64 * 1024, 0x7fffffff);
-  }
-
-  int get _exoBufferDurationMs {
-    if (isLive && Pref.liveBufferSec <= 0) return 0x7fffffff;
-    final seconds = isLive ? Pref.liveBufferSec : Pref.bufferSec;
-    final milliseconds =
-        seconds * _playbackSpeed.value * Duration.millisecondsPerSecond;
-    if (!milliseconds.isFinite || milliseconds <= 0) {
-      return 16000;
-    }
-    return milliseconds.round().clamp(500, 0x7fffffff);
-  }
-
   // 配置播放器
   Future<void> _createVideoController(
     DataSource dataSource,
@@ -1457,13 +1436,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     required bool preserveSubtitle,
   }) async {
     final existingPlayer = _exoPlayerController;
+    final buffer = Pref.exoBuffer(
+      isLive: isLive,
+      playbackSpeed: _playbackSpeed.value,
+    );
     final player =
         existingPlayer ??
         await ExoPlayerController.create(
           enableHardwareDecoding: Pref.enableHA,
           decoderMode: Pref.hardwareDecoding,
-          targetBufferBytes: _exoTargetBufferBytes,
-          bufferDurationMs: _exoBufferDurationMs,
+          targetBufferBytes: buffer.bytes,
+          bufferDurationMs: buffer.durationMs,
           isLive: isLive,
         );
     _exoPlayerController = player;

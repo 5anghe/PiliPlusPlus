@@ -451,18 +451,11 @@ mixin BaseAudioController<T>
     assert(_player == null, _subscriptions = null);
     if (useExoPlayer) {
       try {
-        final targetBuffer = Pref.bufferSize * 0x200000;
-        final targetBufferBytes = targetBuffer.isFinite && targetBuffer > 0
-            ? targetBuffer.round().clamp(64 * 1024, 0x7fffffff)
-            : 4 * 1024 * 1024;
-        final bufferDuration = Pref.bufferSec * Duration.millisecondsPerSecond;
-        final bufferDurationMs = bufferDuration.isFinite && bufferDuration > 0
-            ? bufferDuration.round().clamp(500, 0x7fffffff)
-            : 16000;
+        final buffer = Pref.exoBuffer();
         final player = await ExoPlayerController.create(
           enableHardwareDecoding: Pref.enableHA,
-          targetBufferBytes: targetBufferBytes,
-          bufferDurationMs: bufferDurationMs,
+          targetBufferBytes: buffer.bytes,
+          bufferDurationMs: buffer.durationMs,
         );
         if (isClosed || _isDisposed) {
           await player.dispose();
