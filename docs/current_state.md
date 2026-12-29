@@ -6,6 +6,12 @@
 > Git、源码和构建产物；结束任务前更新。长期规则见 `AGENTS.md`，ExoPlayer 详细兼容
 > 记录见 `docs/android_exoplayer.md`。
 
+## 01E Media3 必要刷新终止后的恢复（2026-12-29，待真机验证）
+
+- 在隔离树 `kettu/01e` 上核对 `origin/main` 的 `44a8c650e41a03ff22e3b4bea3129080f19f5d65`。02D 发现的回归在四个定向用例中复现。必要刷新超时或失败后，手动 seek 和系统确认的新网络都无法准备新 load。修复后恢复这两个入口，分别以目标位置和当前位置准备新源，沿用播放器的暂停意图。旧 load 继续失效，必要刷新在途仍受保护，迟到的旧 token 和旧 load 回调被拒绝。
+- 修复前定向 JVM 分支 25 项中 4 项失败，均停在准备新 load 的断言。修复后 25 项全通过，覆盖在途保护、迟到回包和重新耗尽预算。Android 真机上的跳转位置、暂停意图和切网时序待验证。前后 XML 和开发者检查记录位于 `/tmp/pili-01e.zLVGsy`。
+- 串行检查通过。离线依赖解析、Dart 格式检查（1479 个文件）、Dart 分析（退出 0，74 条 info）、Flutter 152 项、Android JVM 118 项、arm64 Release 及 `git diff --check`。本机验证包为该隔离树的 `build/app/outputs/apk/release/app-arm64-v8a-release.apk`，构建于 2026-12-29 10:22 UTC，应用 `pili++`（`com.shudo.plusplus`），版本 `2.2.1+2026122201`，ABI `arm64-v8a`，Android Debug 证书签名，SHA-256 `bcc4ff4e235e2376db8e85ac0ea69126337dc83761eb8f0594f47fd5cfde88f5`。
+
 ## 01B 第四轮 Media3 必要刷新和精确 EOF（2026-12-29，待真机验证）
 
 - 继续在原隔离工作树 `kettu/01b` 上处理，基线 `42055336baeb415db596fdc29e8261c2a33e3c43`，树 `70aa75beaca3b1b2f5f5f66dd3e9712841f14c67`。开工时核对第三轮 20 个文件的指纹。

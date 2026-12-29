@@ -169,6 +169,89 @@ class Media3NetworkRecoveryTest {
     }
 
     @Test
+    fun manualSeekPreparesFreshLoadAfterRequiredRefreshTimesOut() =
+        assertTerminalRefreshReplacement(timeout = true, recover = ::seekAndPrepare)
+
+    @Test
+    fun manualSeekPreparesFreshLoadAfterRequiredRefreshFails() =
+        assertTerminalRefreshReplacement(timeout = false, recover = ::seekAndPrepare)
+
+    @Test
+    fun validatedHandoverPreparesFreshLoadAfterRequiredRefreshTimesOut() =
+        assertTerminalRefreshReplacement(timeout = true, recover = ::validatedHandover)
+
+    @Test
+    fun validatedHandoverPreparesFreshLoadAfterRequiredRefreshFails() =
+        assertTerminalRefreshReplacement(timeout = false, recover = ::validatedHandover)
+
+    private fun seekAndPrepare(session: Media3NetworkRecovery) {
+        // Same decision as ExoPlayerSession.seekTo: only the recovery branch prepares a new load.
+        if (session.seek()) load = session.newLoad()
+    }
+
+    private fun validatedHandover(session: Media3NetworkRecovery) {
+        session.handover(idle = true, boundaryNs = System.nanoTime())
+    }
+
+    private fun assertTerminalRefreshReplacement(
+        timeout: Boolean,
+        recover: (Media3NetworkRecovery) -> Unit,
+    ) {
+        val session = session()
+        repeat(2) { session.entityChanged(load) }
+        session.handover(idle = false)
+        val retired = load
+        session.entityChanged(retired)
+        val token = queries.single()
+        val fresh = Media3StreamUrls("https://late/v", "https://late/a")
+
+        session.playbackStateChanged(Player.STATE_READY)
+        session.sample(buffering = false, playing = true, bufferedMs = 20_000, bitrate = 512_000)
+        session.sample(buffering = false, playing = false, bufferedMs = 20_000, bitrate = 512_000)
+        assertFalse(session.seek(networkFailure = true))
+        validatedHandover(session)
+        assertSame(retired, load)
+        assertTrue(errors.isEmpty())
+
+        if (timeout) {
+            time = 15_000
+            session.sample(buffering = false, playing = false, bufferedMs = 0, bitrate = 0)
+        } else {
+            session.resolved(token, null, Player.STATE_READY)
+        }
+        assertEquals(1, errors.size)
+        assertTrue(session.terminal)
+        session.resolved(token, fresh, Player.STATE_IDLE)
+        session.sample(buffering = true, playing = false, bufferedMs = 0, bitrate = 0)
+        session.retry(lastAttempt = true)
+        assertEquals(listOf(source, source.fallback()), reopened)
+        assertSame(retired, load)
+
+        recover(session)
+        assertNotSame("Terminal recovery must prepare a fresh load", retired, load)
+        assertFalse(session.terminal)
+        assertTrue(retired.invalidated)
+        val replacement = load
+        val opensAfterRecovery = reopened.toList()
+        session.resolved(token, fresh)
+        session.entityChanged(retired)
+        session.resumeFailed(retired, retired.epoch)
+        assertSame(replacement, load)
+        assertEquals(opensAfterRecovery, reopened)
+
+        // The replacement gets a finite recovery budget again.
+        repeat(2) { session.entityChanged(load) }
+        val nextToken = queries.last()
+        assertEquals(2, queries.size)
+        session.resolved(token, fresh)
+        session.resolved(nextToken, null)
+        repeat(3) { session.retry(lastAttempt = true) }
+        assertTrue(session.terminal)
+        assertEquals(2, errors.size)
+        assertEquals(opensAfterRecovery + source.fallback(), reopened)
+    }
+
+    @Test
     fun requiredReplyCannotReviveCompletedReleasedOrReplacedLoad() {
         for (retire in listOf<(Media3NetworkRecovery) -> Unit>(
             { it.playbackStateChanged(Player.STATE_ENDED) }, { it.close() }, { load = it.newLoad() },
