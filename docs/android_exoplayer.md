@@ -125,45 +125,83 @@ The shared VOD preferences default to 4 MiB per direction and 16 seconds of
 forward buffering. mpv keeps its two demuxer byte limits and speed-scaled time.
 Media3 detail video keeps its existing speed conversion at player creation, and
 standalone audio keeps the configured duration it previously used. Both use the
-same persisted preferences. Media3 streaming uses a 500 ms time floor and a
-64 KiB minimum forward byte target. Large online VOD settings are capped at one
-twelfth of the Android Java heap per pool. The forward byte count is an
-allocator target checked during loading, so an in-flight read and sample
-assembly can exceed it temporarily. The progressive VOD loading check interval is
-at most 256 KiB, checked between extractor reads.
+same persisted preferences. Online VOD uses a 500 ms duration floor and a
+64 KiB base byte target, capped at one twelfth of the Java heap. The forward
+allocator also allows one 64 KiB tail block per track group, capped at the same
+headroom used when less than 500 ms is playable. At that point the allocator can
+use up to the base target plus one forty-eighth of the heap, with the extra
+allowance clamped to 128 KiB–4 MiB. This accounts for multi-block keyframes
+retained after the renderer reads them and a lagging track that holds the
+playback clock while another track has queued data. These are loading
+thresholds. In-flight reads and sample assembly can exceed them. The progressive
+VOD loading check interval is at most 256 KiB, checked between extractor reads.
 
 Media3 1.10.1 checks the combined sample allocator against its byte target and
 its native back-buffer API only accepts a duration. The native back buffer stays
 at zero. HTTP progressive VOD (including Bilibili's separate progressive audio
 and video tracks and standalone audio) has a separate in-memory cache for
-already-read HTTP payload. The tracks share one replay budget and have isolated
-byte offsets. A second pool of the same size stages read-ahead, so prefetched
-bytes cannot evict the history pool directly. The extractor seek map estimates
-the byte offset of the current playhead and lets pages move into history as
-playback advances. Pages are allocated on demand, evicted by recent access and
-have up to 16 KiB of payload each. Both pools and recycled arrays combined have
-at most twice the per-direction budget in byte arrays. Page alignment can reduce
-usable payload. Metadata and native/decoder allocations are outside that bound.
+already-read HTTP payload. The two tracks split one replay budget equally when
+both use HTTP replay. Each track has its own offsets and page eviction. A staging
+pool of the same size holds read-ahead. The 250 ms progress tick and player
+state events update the playhead. Before reading or reopening, the extractor's
+seek map promotes pages whose ends precede the reached seek point. A backward
+seek preserves that promotion even if playback advanced while the loader was
+idle. Up to 16 KiB of payload fits in each page. History, staging and recycled
+arrays together have at most twice the replay budget. Page alignment reduces
+usable payload. Metadata and native or decoder allocations are outside that bound.
 
-On a seek, Media3 can reread a retained range without opening HTTP for that
-prefix. If more bytes are needed, it opens the original source at the first
-miss using the existing network recovery path. The seek map and extractor
-choose the offset, which can precede the requested time. The retained bytes
-include extractor read-ahead, so there is no guaranteed number of seconds
-behind the playhead. Adaptive manifests, unknown-length or encoded responses,
-ICY streams, live streams, and local/offline files bypass replay. A source
-replacement, recovery that prepares a new source, or disposal releases the
-old pages and rejects late writes to that cache. In-place HTTP resume remains
-below the replay layer. Replay has no disk storage or cross-session state.
+On a seek, a cached prefix can be joined to an HTTP tail only when the response
+verifies the same strong ETag, effective URI, total length and byte range. A
+matching `If-Range` on an extractor's internal reposition follows the same
+replay path, including cache writes from the verified tail. Other conditional
+requests go to HTTP and verify any identity already used by the extractor.
+Media3 opens the conditional tail before delivering any cache bytes. A 200
+response that ignored Range can establish the same identity. Media3 then reads
+and skips bytes from the full body up to the tail. An unverifiable tail or
+failed probe uses the original request. When the entity changes or a reopen
+cannot verify an identity that the extractor depends on, recovery prepares an
+independent source at the current playback position. A missing or weak ETag
+permits cache replay only over the complete contiguous suffix supplied by one
+response. Other seeks use normal HTTP playback.
 
-Player information reports `buffer=vod-byte-replay`, `forwardTarget`,
-`nativeBackBuffer=0 ms`, `replayBudget`, `replayHistory`, `replayStaging`, `replayPooled` and cumulative
-`replayRead` in bytes for the current source. Device acceptance should check a
-short backward seek that increases `replayRead`, a seek outside the retained
-range, and playback progress with a full replay cache on high-bitrate VOD and a
-weak network. Repeat with non-default settings, standalone audio, split A/V,
-network recovery, rapid switching, local playback and live. The prior device
-acceptance criteria for decoder selection and first frame still apply.
+If a network read fails or reaches an early EOF after delivering bytes, the
+first read after a retry checks the previous response's strong ETag, effective
+URI, total length and response range. An unverified retry uses the existing
+bounded media recovery sequence to rebuild the extractor or switch sources.
+Media3 can reset the extractor for a fresh seek before the next read. Normal
+EOF, loader interruption and internal reposition without a read failure do
+not enter this retry check.
+
+A permanently invalidated source keeps its required URL refresh while buffered
+samples are still playable. The refresh still expires and is scoped to the
+current load and token. A successful reply rebuilds from the current playhead.
+A normal low-speed refresh can still be canceled when playback recovers.
+
+A zero-byte HTTP 416 at the exact known end is a clean EOF when the effective
+URI and `Content-Range: bytes */N` agree with the prior response and no validator
+conflicts. This clears the interrupted read state. Subsequent joins still need
+a matching strong validator before reading any bytes across responses.
+
+A keyframe can precede the requested time by several seconds. If prefetch spans
+more than the available staging budget before the next seek point, some bytes
+may be evicted before promotion. Bitrate, keyframe spacing, page alignment and
+A/V partitioning determine the effective backseek span. Adaptive manifests,
+unknown-length or encoded responses, ICY streams, live streams and local/offline
+files bypass replay. Source replacement and disposal release pages and reject
+late writes. In-place network handover still uses the existing recovery layer.
+Replay has no disk storage or cross-session state.
+
+During playback, player information reports `forwardTarget`, `replayBudget`,
+`replayHistory`, `replayStaging`, `replayPooled`, total `replayRead` and the
+separate cumulative `historyRead` and `stagingRead` byte counters. On device,
+play past a seek point, jump back and compare both counters. Repeat with a seek
+outside the retained range, high-bitrate VOD, a weak network, non-default settings,
+standalone audio, split A/V, network recovery, in-app mini-player, rapid switching,
+local playback and live. Decoder selection and first frame checks also apply.
+
+The host integration tests include a synthetic MP4 and WAV with a simulated
+clock. Playback on actual sites and inspection of CDN behavior still require
+an Android device.
 
 ### 2026-11-04 upstream sync: independent live buffering (device acceptance pending)
 

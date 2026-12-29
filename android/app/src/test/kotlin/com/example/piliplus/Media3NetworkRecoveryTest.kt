@@ -1,6 +1,7 @@
 package com.example.piliplus
 
 import org.junit.Assert.*
+import androidx.media3.common.Player
 import org.junit.Test
 
 class Media3NetworkRecoveryTest {
@@ -71,6 +72,118 @@ class Media3NetworkRecoveryTest {
     }
 
     @Test
+    fun entityChangeReopensOnlyTheCurrentLoadAcrossBothDashTracks() {
+        val session = session()
+        val changed = load
+        session.entityChanged(changed)
+        session.entityChanged(changed)
+        assertNotSame(changed, load)
+        assertEquals(listOf(source), reopened)
+
+        session.close()
+        session.entityChanged(load)
+        assertEquals(listOf(source), reopened)
+    }
+
+    @Test
+    fun repeatedUnverifiableRetriesSpendTheExistingRecoveryBudget() {
+        val session = session()
+        session.entityChanged(load)
+        session.entityChanged(load)
+        session.entityChanged(load)
+        session.entityChanged(load) // Another DASH track fails while the URL refresh is in progress.
+        val fresh = Media3StreamUrls("https://fresh/v", "https://fresh/a")
+        session.resolved(queries.single(), fresh)
+        repeat(3) { session.entityChanged(load) }
+        assertEquals(listOf(source, source.fallback(), fresh), reopened)
+        assertEquals(1, queries.size)
+        assertEquals(1, errors.size)
+        assertTrue(session.terminal)
+    }
+
+    @Test
+    fun permanentlyInvalidLoadAcceptsRefreshWhileOldSamplesStillPlay() {
+        val session = session()
+        repeat(3) { session.entityChanged(load) }
+        val fresh = Media3StreamUrls("https://fresh/v", "https://fresh/a")
+        val token = queries.single()
+        val invalid = load
+        session.playbackStateChanged(Player.STATE_READY)
+        session.sample(buffering = false, playing = true, bufferedMs = 30_000, bitrate = 512_000)
+        session.seek()
+        session.handover(idle = true)
+        session.entityChanged(invalid)
+        session.resolved(token - 1, fresh, Player.STATE_READY)
+        assertSame(invalid, load)
+        assertTrue(session.requiresReplacement)
+        session.resolved(token, fresh, Player.STATE_READY)
+        assertEquals(listOf(source, source.fallback(), fresh), reopened)
+        assertFalse(session.requiresReplacement)
+        session.resolved(token, fresh, Player.STATE_READY)
+        session.entityChanged(invalid)
+        assertEquals(3, reopened.size)
+    }
+
+    @Test
+    fun readyRefreshReplyForInvalidSourceReopensEvenWithPausedPlayback() {
+        val session = session()
+        repeat(3) { session.entityChanged(load) }
+        val fresh = Media3StreamUrls("https://fresh/v", "https://fresh/a")
+        session.sample(buffering = false, playing = false, bufferedMs = 20_000, bitrate = 512_000)
+        session.resolved(queries.single(), fresh, Player.STATE_READY)
+        assertEquals(fresh, reopened.last())
+        assertFalse(session.requiresReplacement)
+    }
+
+    @Test
+    fun loaderInvalidationProtectsAnInFlightOrdinaryRefreshBeforeItsCallback() {
+        val session = session()
+        session.retry(true)
+        val retired = load
+        val fresh = Media3StreamUrls("https://fresh/v", "https://fresh/a")
+        retired.invalidated = true // Loader reports the invalidation before posting its callback.
+        session.playbackStateChanged(Player.STATE_READY)
+        session.sample(buffering = false, playing = true, bufferedMs = 10_000, bitrate = 512_000)
+        session.resolved(queries.single(), fresh, Player.STATE_READY)
+        session.entityChanged(retired, Player.STATE_READY)
+        assertEquals(listOf(fresh), reopened)
+        assertEquals(1, queries.size)
+    }
+
+    @Test
+    fun requiredRefreshTimesOutWhilePlayingOldSamplesOrWhenLateReplyArrivesFirst() {
+        for (sampleFirst in listOf(false, true)) {
+            val initialOpens = reopened.size
+            val initialErrors = errors.size
+            val session = session()
+            repeat(3) { session.entityChanged(load) }
+            val token = queries.last()
+            time += 15_000
+            if (sampleFirst) session.sample(false, true, 20_000, 512_000)
+            session.resolved(token, source, Player.STATE_READY)
+            assertTrue(session.terminal)
+            assertEquals(initialOpens + 2, reopened.size)
+            assertEquals(initialErrors + 1, errors.size)
+            assertEquals("Playback URL refresh timed out", errors.last())
+        }
+    }
+
+    @Test
+    fun requiredReplyCannotReviveCompletedReleasedOrReplacedLoad() {
+        for (retire in listOf<(Media3NetworkRecovery) -> Unit>(
+            { it.playbackStateChanged(Player.STATE_ENDED) }, { it.close() }, { load = it.newLoad() },
+        )) {
+            val initialOpens = reopened.size
+            val session = session()
+            repeat(3) { session.entityChanged(load) }
+            retire(session)
+            session.resolved(queries.last(), source, Player.STATE_READY)
+            assertEquals(initialOpens + 2, reopened.size)
+            assertTrue(errors.isEmpty())
+        }
+    }
+
+    @Test
     fun liveAndIdleStartFreshSourcesImmediately() {
         session(live = true).handover(false)
         session().handover(true)
@@ -132,10 +245,25 @@ class Media3NetworkRecoveryTest {
     fun alreadyReadyButPausedDoesNotAcceptLateRefresh() {
         val session = session()
         session.retry(true)
-        session.ready()
-        session.resolved(queries.single(), null)
+        session.resolved(queries.single(), null, Player.STATE_READY)
         assertTrue(errors.isEmpty())
         assertTrue(reopened.isEmpty())
+    }
+
+    @Test
+    fun ordinaryRefreshReplyIsIgnoredAfterPlaybackRecoversButWrongTokenCannotClearIt() {
+        val session = session()
+        session.retry(true)
+        val token = queries.single()
+        session.resolved(token + 1, source, Player.STATE_READY)
+        session.resolved(token, source, Player.STATE_BUFFERING)
+        assertEquals(listOf(source), reopened)
+        val another = session()
+        another.retry(true)
+        another.sample(buffering = false, playing = true, bufferedMs = 10_000, bitrate = 512_000)
+        another.resolved(queries.last(), source, Player.STATE_BUFFERING)
+        assertEquals(listOf(source), reopened)
+        assertTrue(errors.isEmpty())
     }
 
     @Test
