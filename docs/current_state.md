@@ -1,10 +1,39 @@
 # pili++ 当前项目状态
 
-> 最后核对：2026-12-28 +08:00
+> 最后核对：2026-12-29 +08:00
 >
 > 本文件记录会随开发变化、但后续任务必须知道的事实。开始任务时先核对这里与实际
 > Git、源码和构建产物；结束任务前更新。长期规则见 `AGENTS.md`，ExoPlayer 详细兼容
 > 记录见 `docs/android_exoplayer.md`。
+
+## 01B 第四轮 Media3 必要刷新和精确 EOF（2026-12-29，待真机验证）
+
+- 继续在原隔离工作树 `kettu/01b` 上处理，基线 `42055336baeb415db596fdc29e8261c2a33e3c43`，树 `70aa75beaca3b1b2f5f5f66dd3e9712841f14c67`。开工时核对第三轮 20 个文件的指纹。
+- 修复前，新增的必要刷新与精确 EOF 用例均失败（Gradle 退出 1）。原址与备用源已耗尽时，旧样本的 READY 会丢弃当前失效源的刷新结果；真实 HTTP 416 在已知资源的精确末尾会触发无谓重建。原始结果与日志在 `/tmp/pili-buffer-01b-r4.bzzFuG`。
+- 加载线程先标记对应源已永久失效，再在主线程处理。控制器对失效源的刷新继续管理 token、截止时间与恢复预算；旧缓冲的 READY 或 playing、同源 seek 和切网不取消该刷新。有效结果以当前播放位置和播放意图接管；普通刷新仍可因 READY 或正常播放而作废，已完成、切源、释放和过期响应不能重新打开旧媒体。
+- 仅在零字节 416 与已知末尾一致、有效 URI 相同且响应的验证标识无冲突时接受精确 EOF，并清除旧重试身份。回归通过真实 Media3 HTTP 覆盖匹配 If-Range、直接中断后的 EOF、再跳转及长度、验证标识、重定向、超范围反例。该路径不交付 HTTP 正文，也不改变普通续读或切网的强验证门槛。
+- 串行验证通过，离线依赖解析、Dart 格式检查 1479 个文件、`dart analyze`（退出 0，74 条 info）、Flutter 152 项、Android JVM 114 项（回读集成 18 项、恢复控制器 21 项）、arm64 Release 构建及 `git diff --check` 均退出 0。修复前后测试 XML、命令日志及逐文件指纹位于 `/tmp/pili-buffer-01b-r4.bzzFuG`。
+- arm64 本机验证包 `/tmp/pili-buffer-01b-r4.bzzFuG/pili++-2.2.1-2026122201-arm64-v8a-release-round4.apk`，构建时间 2026-12-29 09:50:29 UTC，应用名 `pili++`，applicationId `com.shudo.plusplus`，版本 `2.2.1+2026122201`，Android Debug 证书签名。APK SHA-256 `5ae19f7dc20d548097ea910a4f568b88593c92bac4dc430601ab397ef5e52cae`。
+- 待独立复测和 Android 真机联调，包括真实 CDN、缓冲期间刷新接管、播放位置、小窗和生命周期。真实服务器可能省略 416 的 ETag，零字节 EOF 只能验证请求边界，随后任何网络拼接仍要重新验证实体。
+
+## 01B 第三轮 Android Media3 直接网络读断点续传（2026-12-29，待真机验证）
+
+- 继续在 `kettu/01b` 原隔离树上处理，基线 `42055336baeb415db596fdc29e8261c2a33e3c43`，树 `70aa75beaca3b1b2f5f5f66dd3e9712841f14c67`。修改前按第二轮清单核对了 19 个文件。
+- 02B 用真实 Media3 复现普通网络先交付 16 KiB、SocketTimeout 后从 16384 续读的情况下，同长度 206 仍能拼接同一 URL 上不同版本的无 ETag / 同弱 ETag 响应。第三轮在读异常或提前 EOF 后记录此次已交付数据的响应身份，首个续读字节前验证有效 URI、强 ETag、总长和范围。无法验证时让既有恢复预算重建当前媒体源，重复失败逐步走备用源、刷新或终止。同一强实体允许直接继续。Media3 的实际 seek/reset 清除读故障标记；主动中断、正常 EOF 和无 ETag 的正常内部重定位沿用其各自语义。
+- Android Gradle 回归增加了真实本机套接字超时、提前 EOF、断点重开强标识同/换实体、同弱/缺失标识换实体，以及主动中断、真实 WAV extractor seek/reset、弱标识尾段正常重定位。原 02B 证据只读。第三轮证据及逐文件指纹在 `/tmp/pili-buffer-01b-r3.oPetgo`。
+- 最终 Android JVM 105 项通过（含 15 项 Media3 集成回归），Flutter 152 项通过。`flutter pub get --offline --enforce-lockfile`、Dart 格式检查（1479 文件）、`dart analyze`（退出 0，74 条 info）、`git diff --check` 和 arm64 Release 构建通过。验证包位于 `/tmp/pili-buffer-01b-r3.oPetgo/pili++-2.2.1-2026122201-arm64-v8a-release-round3.apk`，构建时间 2026-12-29 09:21:09 UTC，应用名 `pili++`，applicationId `com.shudo.plusplus`，版本 `2.2.1+2026122201`，ABI `arm64-v8a`，使用 Android Debug 证书签名。APK SHA-256 为 `fc9773b76fb228c2e755dc6bef13fdf2ebda9ec7102c415c84013d2de2c02c81`。本批只做本机验证。
+- 待独立复验和真实 Android 验收。无强标识下，正常解封装重定位仍由 Media3 发出原生请求；实际断点故障恢复可能重新缓冲。没有真实 CDN 或 Android 设备的联调证据。
+
+## 01B 第二轮 Android Media3 点播双向缓存复验（2026-12-29，待真机验证）
+
+- 隔离工作树 `/var/lib/codeg-pi/projects/PiliPlusPlus-worktrees/kettu-01b-78e878fa`，分支 `kettu/01b`，起点 `origin/main` 的 `42055336baeb415db596fdc29e8261c2a33e3c43`，树 `70aa75beaca3b1b2f5f5f66dd3e9712841f14c67`。主检出 HEAD 为 `d9f879446`。
+- 两种播放器继续共用每向 4 MiB、前向 16 秒的点播默认。Media3 进度 tick 和状态事件更新回读时钟，回跳前保留已到达位置。每条渐进式音视频流使用自己的 seek map 和缓存分区，分别统计 `historyRead` 和 `stagingRead`；两个缓存池及复用数组合计至多两倍回读预算。
+- Media3 内部重定位带匹配的强 ETag `If-Range` 时，可继续读取缓存、验证续读并写回。首次或条件不匹配时交给 HTTP，同名头按大小写不敏感合并。交付缓存前确认续读的有效 URI、强 ETag、总长和范围。无从验证或探测失败时按原请求读取；若已有应维持的实体且不能重新验证，重建当前媒体源。忽略 Range 的 200 在实体可验证时仍可续读，但需跳过响应前缀。无强验证时仅能回读同一响应中至 EOF 完整驻留的尾段。实际跨度受关键帧、码率和拆轨份额限制。
+- 最小在线点播设置实测只剩 1 ms 缓冲时，单轨消费并按播放位置丢弃后仍占 640 KiB，首轮实现停止继续加载。第二轮在可播放缓冲低于 500 ms 时适用有界额外预算，同时计入每个轨组的 64 KiB 尾块。基础调度门槛最低 64 KiB，受 Java 堆的 1/12 限制；额外额度为堆的 1/48 限制到 128 KiB–4 MiB。调度检查之间的在途读取和大样本可暂时超量。直播和本地保持既有加载策略。
+- 回归迁入 `:app:testDebugUnitTest`，由 Gradle 解析项目的 Media3 依赖，使用仓库内的最小 Android JVM shim、本机 HTTP 和合成 MP4/WAV。命令与素材生成方式见 `tool/README.md`。首次条件请求、同实体的中途重开与写入、无/弱标识、200/206、503、截断及实体变化都有覆盖。真实 MP4 与 WAV 解封装器使用测试时钟，3.25 秒回跳至 1.25 秒后，两轨分别读回 4,238 和 3,200 字节历史，均通过 206 验证尾部。
+- 第二轮离线依赖解析、Dart 格式检查（1479 个文件）、静态分析（退出 0，74 条 info）、Flutter 全量 152 项、Android JVM 99 项（含 10 项 Media3 集成回归）及 `git diff --check` 通过。最终 arm64 Release 构建通过。本机验证包 `/tmp/pili-buffer-01b-r2.ytTkQI/pili++-2.2.1-2026122201-arm64-v8a-release-round2.apk`，构建时间 2026-12-29 09:04:59 UTC，应用名 `pili++`、applicationId `com.shudo.plusplus`、版本 `2.2.1+2026122201`、ABI `arm64-v8a`，Android Debug 证书签名，APK SHA-256 `75ac3e1ab331926ebd9d5bf1033f5c446e8247fb1702da4a74719ce1e3591450`。正式签名校验和发布留待正式交付。
+- 首轮日志在 `/tmp/pili-buffer-01b.STMmoB`，验证包保存在 `/tmp/pili-buffer-01b-r2.ytTkQI/round1`。第二轮验证日志、首轮哈希和最终哈希清单位于 `/tmp/pili-buffer-01b-r2.ytTkQI`。
+- 待独立审查与真机验收。真实视频网站 CDN、持续 READY 下的前后跳转、高码率拆轨、独立音频、切网、小窗往返、直播及本地仍需验证。改动集中在 Android 播放器和 JVM 测试。
 
 ## Android 构建机内存优化（2026-12-28）
 

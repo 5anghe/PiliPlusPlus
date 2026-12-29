@@ -30,6 +30,9 @@ internal class Media3RecoveryPolicy {
         return advance(nowMs, hasFallback, allowReconnect = false)
     }
 
+    fun unverifiableResume(nowMs: Long, hasFallback: Boolean): Action =
+        advance(nowMs, hasFallback, allowReconnect = false)
+
     fun sample(
         nowMs: Long,
         buffering: Boolean,

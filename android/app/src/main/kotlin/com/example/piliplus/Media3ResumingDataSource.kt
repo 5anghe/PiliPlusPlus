@@ -27,6 +27,7 @@ internal class Media3ResumingDataSource(
     private var delivered = 0L
     private var expectedLength = C.LENGTH_UNSET.toLong()
     private var resumed = false
+    internal val responseCode: Int get() = (source as? HttpDataSource)?.responseCode ?: -1
 
     override fun addTransferListener(transferListener: TransferListener) {
         if (transferListener !in listeners) {
@@ -106,14 +107,15 @@ internal class Media3ResumingDataSource(
         val expected = entity ?: throw IOException("Media3 cannot verify the original HTTP entity")
         val remaining = expectedLength - delivered
         if (remaining <= 0) throw IOException("Media3 invalid resume position")
+        val expectedUri = uri
         val request = original.subrange(delivered, remaining)
-            .withAdditionalHeaders(mapOf("If-Range" to expected.etag))
+            .withIfRange(expected.etag)
         close()
         val next = newSource()
         next.addTransferListener(RequirePartialResponse)
         openedAtNs = System.nanoTime()
         val opened = next.open(request)
-        if (next !is HttpDataSource || next.responseCode != HttpURLConnection.HTTP_PARTIAL ||
+        if (next !is HttpDataSource || next.uri != expectedUri || next.responseCode != HttpURLConnection.HTTP_PARTIAL ||
             Media3ResumeEntity.parse(
                 next.responseCode, next.responseHeaders, request.position, request.length, opened,
             ) != expected
@@ -164,11 +166,33 @@ internal class Media3ResumingDataSource(
     }
 }
 
-/** Only a strong validator can establish byte-for-byte identity for If-Range. */
-internal data class Media3ResumeEntity(val etag: String, val total: Long, val endExclusive: Long) {
+internal fun DataSpec.withIfRange(etag: String): DataSpec = withRequestHeaders(
+    httpRequestHeaders.filterKeys { !it.equals("If-Range", ignoreCase = true) } + ("If-Range" to etag),
+)
+/** Byte range validated against the actual HTTP response and the DataSource's open length. */
+internal data class Media3HttpRange(
+    val total: Long,
+    val endExclusive: Long,
+    val strongEtag: String?,
+) {
     companion object {
         private val strongTag = Regex("\"[!#-~\\x80-\\xff]*\"")
         private val contentRange = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)", RegexOption.IGNORE_CASE)
+        private val unsatisfiedRange = Regex("bytes \\*/([0-9]+)", RegexOption.IGNORE_CASE)
+
+        fun confirmsEof(
+            headers: Map<String, List<String>>,
+            previousHeaders: Map<String, List<String>>,
+            position: Long,
+        ): Boolean {
+            val total = headers.singleHeader("Content-Range")?.let(unsatisfiedRange::matchEntire)
+                ?.groupValues?.get(1)?.toLongOrNull()
+            if (total != position) return false
+            val previousTag = previousHeaders.singleHeader("ETag")
+            val actualTag = headers.singleHeader("ETag")
+            return actualTag == null || strongTag.matches(actualTag.removePrefix("W/")) &&
+                (previousTag == null || actualTag == previousTag)
+        }
 
         fun parse(
             code: Int,
@@ -176,17 +200,12 @@ internal data class Media3ResumeEntity(val etag: String, val total: Long, val en
             position: Long,
             length: Long,
             opened: Long,
-        ): Media3ResumeEntity? {
-            fun header(name: String): String? {
-                val matches = headers.entries.filter { it.key.equals(name, ignoreCase = true) }
-                if (matches.isEmpty()) return null
-                return matches.singleOrNull()?.value?.singleOrNull()?.trim() ?: ""
-            }
+        ): Media3HttpRange? {
+            val tag = headers.singleHeader("ETag")?.takeIf(strongTag::matches)
+            if (headers.singleHeader("Content-Encoding")?.equals("identity", ignoreCase = true) == false) return null
 
-            val tag = header("ETag")?.takeIf(strongTag::matches) ?: return null
-            if (header("Content-Encoding")?.equals("identity", ignoreCase = true) == false) return null
-            val size = header("Content-Length")?.let { it.toLongOrNull() ?: return null }
-            val range = header("Content-Range")
+            val size = headers.singleHeader("Content-Length")?.let { it.toLongOrNull() ?: return null }
+            val range = headers.singleHeader("Content-Range")
             val bounded = length != C.LENGTH_UNSET.toLong()
             val total = when (code) {
                 HttpURLConnection.HTTP_OK -> {
@@ -210,7 +229,30 @@ internal data class Media3ResumeEntity(val etag: String, val total: Long, val en
             }
             val requested = if (bounded) length else total - position
             if (opened != C.LENGTH_UNSET.toLong() && opened != requested) return null
-            return Media3ResumeEntity(tag, total, position + requested)
+            return Media3HttpRange(total, position + requested, tag)
+        }
+    }
+}
+
+private fun Map<String, List<String>>.singleHeader(name: String): String? {
+    val matches = entries.filter { it.key.equals(name, ignoreCase = true) }
+    if (matches.isEmpty()) return null
+    return matches.singleOrNull()?.value?.singleOrNull()?.trim() ?: ""
+}
+
+/** Only a strong validator can establish byte-for-byte identity for a network handover. */
+internal data class Media3ResumeEntity(val etag: String, val total: Long, val endExclusive: Long) {
+    companion object {
+        fun parse(
+            code: Int,
+            headers: Map<String, List<String>>,
+            position: Long,
+            length: Long,
+            opened: Long,
+        ): Media3ResumeEntity? {
+            val range = Media3HttpRange.parse(code, headers, position, length, opened) ?: return null
+            val tag = range.strongEtag ?: return null
+            return Media3ResumeEntity(tag, range.total, range.endExclusive)
         }
     }
 }

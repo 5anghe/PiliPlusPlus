@@ -379,6 +379,7 @@ private class ExoPlayerSession(
     private val disposed = AtomicBoolean(false)
     private var recovery: Media3NetworkRecovery? = null
     private var vodReplay: Media3VodReplayBuffer? = null
+    private var reopenedReplayWithoutRecovery = false
     private val networkObserver = Media3NetworkObserver(context, mainHandler) { boundaryNs ->
         val state = player.playbackState
         if (state != Player.STATE_ENDED &&
@@ -437,6 +438,7 @@ private class ExoPlayerSession(
         networkObserver.stop()
         recovery?.close()
         recovery = null
+        reopenedReplayWithoutRecovery = false
         mediaGeneration = generation
         mediaRequest = MediaRequest(
             urls,
@@ -635,8 +637,8 @@ private class ExoPlayerSession(
             .setDefaultRequestProperties(request.headers)
         request.headers["User-Agent"]?.let(httpFactory::setUserAgent)
         val owner = recovery
-        val factory = if (owner == null) httpFactory else {
-            val load = owner.newLoad()
+        val load = owner?.newLoad()
+        val factory = if (owner == null || load == null) httpFactory else {
             DataSource.Factory {
                 Media3ResumingDataSource(
                     httpFactory,
@@ -651,11 +653,16 @@ private class ExoPlayerSession(
             }
         }
 
-        fun source(url: String): MediaSource {
-            val uri = resolveMediaUri(url)
-            val replayBudget = configuration.bufferPolicy.replayBudgetFor(
-                request.isLive, uri.scheme, Util.inferContentType(uri),
-            )
+        val videoUri = resolveMediaUri(request.videoUrl)
+        val audioUri = request.audioUrl?.takeIf { it.isNotBlank() && it != request.videoUrl }
+            ?.let(::resolveMediaUri)
+        fun replayBudget(uri: Uri) = configuration.bufferPolicy.replayBudgetFor(
+            request.isLive, uri.scheme, Util.inferContentType(uri),
+        )
+        val replayStreams = listOfNotNull(videoUri, audioUri).count { replayBudget(it) > 0 }
+
+        fun source(uri: Uri): MediaSource {
+            val replayBudget = replayBudget(uri)
             val item = MediaItem.Builder().setUri(uri).apply {
                 if (request.isLive) {
                     setLiveConfiguration(MediaItem.LiveConfiguration.Builder().build())
@@ -665,11 +672,24 @@ private class ExoPlayerSession(
                 return DefaultMediaSourceFactory(DefaultDataSource.Factory(context, factory))
                     .createMediaSource(item)
             }
-            val buffer = vodReplay ?: Media3VodReplayBuffer(replayBudget).also {
-                it.playbackPositionUs = Util.msToUs(positionMs.coerceAtLeast(0))
+            val buffer = vodReplay ?: Media3VodReplayBuffer(replayBudget, replayStreams).also {
+                it.updatePlaybackPosition(Util.msToUs(positionMs.coerceAtLeast(0)))
                 vodReplay = it
             }
-            val resource = Media3VodReplayResource(buffer)
+            val resource = Media3VodReplayResource(buffer) {
+                // The old samples may still report READY before the loader's callback is handled.
+                load?.invalidated = true
+                mainHandler.post {
+                    if (vodReplay === buffer) {
+                        if (owner != null && load != null) {
+                            owner.entityChanged(load, player.playbackState)
+                        } else if (!reopenedReplayWithoutRecovery) {
+                            reopenedReplayWithoutRecovery = true
+                            prepareMedia(player.currentPosition, player.playWhenReady)
+                        }
+                    }
+                }
+            }
             return ProgressiveMediaSource.Factory(
                 DataSource.Factory { Media3VodReplayDataSource(factory.createDataSource(), resource) },
                 ProgressiveMediaExtractor.Factory { resource.extractor() },
@@ -677,16 +697,9 @@ private class ExoPlayerSession(
                 .createMediaSource(item)
         }
 
-        val videoSource = source(request.videoUrl)
-        val mediaSource = if (!request.audioUrl.isNullOrBlank() &&
-            request.audioUrl != request.videoUrl
-        ) {
-            MergingMediaSource(
-                true,
-                true,
-                videoSource,
-                source(request.audioUrl),
-            )
+        val videoSource = source(videoUri)
+        val mediaSource = if (audioUri != null) {
+            MergingMediaSource(true, true, videoSource, source(audioUri))
         } else {
             videoSource
         }
@@ -705,9 +718,7 @@ private class ExoPlayerSession(
     }
 
     override fun onEvents(player: Player, events: Player.Events) {
-        if (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_ENDED) {
-            recovery?.ready()
-        }
+        recovery?.playbackStateChanged(player.playbackState)
         applicationSubtitles.synchronize()
         emitState()
     }
@@ -783,9 +794,11 @@ private class ExoPlayerSession(
     }
 
     fun seekTo(positionMs: Long) {
-        val recoverIdle = recovery != null &&
-            (recovery?.terminal == true || player.playerError?.isNetworkFailure() == true)
-        recovery?.seek()
+        val network = recovery
+        val recoverIdle = network != null && !network.requiresReplacement &&
+            (network.terminal || player.playerError?.isNetworkFailure() == true)
+        updateReplayPosition()
+        network?.seek()
         player.seekTo(positionMs)
         if (recoverIdle) {
             prepareMedia(positionMs, player.playWhenReady)
@@ -811,11 +824,7 @@ private class ExoPlayerSession(
 
     fun resolvePlaybackUrls(generation: Long, token: Long, urls: Media3StreamUrls?) {
         if (generation != mediaGeneration) return
-        if (player.playbackState == Player.STATE_READY || player.playbackState == Player.STATE_ENDED) {
-            recovery?.ready()
-        } else {
-            recovery?.resolved(token, urls)
-        }
+        recovery?.resolved(token, urls, player.playbackState)
     }
 
     private fun networkRecoveryFailed(reason: String) {
@@ -1167,6 +1176,11 @@ private class ExoPlayerSession(
         emitState()
     }
 
+    private fun updateReplayPosition(): Long {
+        val positionMs = player.currentPosition.coerceAtLeast(0L)
+        vodReplay?.updatePlaybackPosition(Util.msToUs(positionMs))
+        return positionMs
+    }
     fun emitProgress() {
         recovery?.let { active ->
             val bitrate = mediaRequest?.bitrate?.takeIf { it > 0 }
@@ -1181,16 +1195,23 @@ private class ExoPlayerSession(
             )
         }
         sendEvent(
-            baseEvent("progress") + mapOf(
-                "positionMs" to player.currentPosition.coerceAtLeast(0L),
-                "bufferedMs" to player.bufferedPosition.coerceAtLeast(0L),
-                "durationMs" to duration(),
-            ),
+            baseEvent("progress") + buildMap(
+                if (vodReplay == null) 3 else 4,
+            ) {
+                put("positionMs", updateReplayPosition())
+                put("bufferedMs", player.bufferedPosition.coerceAtLeast(0L))
+                put("durationMs", duration())
+                vodReplay?.let {
+                    put("playbackConfiguration", configuration.description(
+                        softwareVideoFallback, mediaRequest?.urls?.online, it,
+                    ))
+                }
+            },
         )
     }
 
     fun emitState() {
-        vodReplay?.playbackPositionUs = Util.msToUs(player.currentPosition.coerceAtLeast(0))
+        val positionMs = updateReplayPosition()
         sendEvent(
             baseEvent("state") + mapOf(
                 "playing" to player.isPlaying,
@@ -1200,7 +1221,7 @@ private class ExoPlayerSession(
                 "completed" to (
                     mediaRequest?.isLive != true && player.playbackState == Player.STATE_ENDED
                 ),
-                "positionMs" to player.currentPosition.coerceAtLeast(0L),
+                "positionMs" to positionMs,
                 "bufferedMs" to player.bufferedPosition.coerceAtLeast(0L),
                 "durationMs" to duration(),
                 "width" to display.width,
@@ -1716,7 +1737,8 @@ private data class Media3PlaybackConfiguration(
             val snapshot = replay.snapshot()
             append(", replayBudget=${replay.budgetBytes} bytes, replayHistory=${snapshot.historyBytes} bytes")
             append(", replayStaging=${snapshot.stagingBytes} bytes, replayPooled=${snapshot.pooledBytes} bytes")
-            append(", replayRead=${snapshot.readBytes} bytes")
+            append(", replayRead=${snapshot.readBytes} bytes, historyRead=${snapshot.historyReadBytes} bytes")
+            append(", stagingRead=${snapshot.stagingReadBytes} bytes")
         }
     }
 

@@ -1,5 +1,6 @@
 package com.example.piliplus
 
+import androidx.media3.common.Player
 import com.example.piliplus.Media3RecoveryPolicy.Action
 import java.util.concurrent.atomic.AtomicLong
 
@@ -58,6 +59,8 @@ internal class Media3NetworkRecovery(
     class Load {
         val bytes = AtomicLong()
         val createdNs = System.nanoTime()
+        @Volatile var invalidated = false
+        var invalidationHandled = false // Player thread only.
         @Volatile var boundaryNs = Long.MAX_VALUE
             private set
         @Volatile var epoch = 0L
@@ -69,6 +72,7 @@ internal class Media3NetworkRecovery(
         }
     }
     private var load: Load? = null
+    val requiresReplacement: Boolean get() = load?.invalidated == true
     fun newLoad() = Load().also {
         invalidate()
         load = it
@@ -85,18 +89,21 @@ internal class Media3NetworkRecovery(
     }
 
     fun seek() {
+        if (requiresReplacement) return
         invalidate()
         terminal = false
         policy.reset()
     }
 
-    fun ready() {
-        if (refreshing != null) invalidate()
+    fun playbackStateChanged(state: Int) {
+        if (refreshing != null && (state == Player.STATE_ENDED ||
+                state == Player.STATE_READY && !requiresReplacement)
+        ) invalidate()
     }
 
     fun handover(idle: Boolean, boundaryNs: Long = Long.MAX_VALUE) {
         val active = load ?: return
-        if (!idle && active.createdNs >= boundaryNs) return
+        if (active.invalidated || !idle && active.createdNs >= boundaryNs) return
         invalidate()
         if (terminal) policy.reset()
         terminal = false
@@ -105,8 +112,19 @@ internal class Media3NetworkRecovery(
     }
 
     fun resumeFailed(request: Load, epoch: Long) {
-        if (load !== request || epoch != serial || epoch != request.epoch || terminal) return
+        if (load !== request || request.invalidated || epoch != serial || epoch != request.epoch || terminal) return
         perform(Action.REOPEN)
+    }
+
+    fun entityChanged(request: Load, state: Int = Player.STATE_BUFFERING) {
+        if (load !== request || request.invalidationHandled || terminal) return
+        request.invalidationHandled = true
+        request.invalidated = true
+        if (state == Player.STATE_ENDED) {
+            playbackStateChanged(state)
+            return
+        }
+        if (refreshing == null) perform(policy.unverifiableResume(now(), urls.hasFallback))
     }
 
     fun sample(
@@ -119,14 +137,15 @@ internal class Media3NetworkRecovery(
         val active = load ?: return
         if (terminal) return
         if (refreshing != null) {
-            if (playing) {
+            if (playing && !active.invalidated) {
                 invalidate()
             } else {
                 // Also bound the wait if the event channel is detached before Dart can reply.
-                if (now() - refreshStartedMs >= 15_000L) finish("Playback URL refresh timed out")
+                refreshTimedOut()
                 return
             }
         }
+        if (active.invalidated) return
         perform(
             policy.sample(
                 now(), buffering, playing,
@@ -140,7 +159,7 @@ internal class Media3NetworkRecovery(
 
     // Explicit load errors come through Flutter's existing retry budget and delay.
     fun retry(lastAttempt: Boolean) {
-        if (load == null || refreshing != null || terminal) return
+        if (load == null || requiresReplacement || refreshing != null || terminal) return
         perform(policy.failed(now(), urls.hasFallback, lastAttempt))
     }
 
@@ -164,8 +183,10 @@ internal class Media3NetworkRecovery(
         }
     }
 
-    fun resolved(token: Long, value: Media3StreamUrls?) {
+    fun resolved(token: Long, value: Media3StreamUrls?, state: Int = Player.STATE_BUFFERING) {
         if (refreshing != token) return
+        playbackStateChanged(state)
+        if (refreshing != token || refreshTimedOut()) return
         refreshing = null
         if (value == null || !value.online || value.audio.isNullOrBlank() != urls.audio.isNullOrBlank()) {
             finish("Failed to refresh matching playback URLs")
@@ -176,6 +197,11 @@ internal class Media3NetworkRecovery(
         reopen(urls)
     }
 
+    private fun refreshTimedOut(): Boolean {
+        if (now() - refreshStartedMs < 15_000L) return false
+        finish("Playback URL refresh timed out")
+        return true
+    }
     private fun finish(reason: String) {
         terminal = true
         invalidate()
