@@ -72,7 +72,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 import kotlin.math.max
-import kotlin.math.roundToInt
 
 /**
  * Small, app-local Media3 bridge used by the experimental Android player.
@@ -350,9 +349,7 @@ private class ExoPlayerSession(
         it.playWhenReady = false
     }
 
-    private var width = 0
-    private var height = 0
-    private var rotationDegrees = 0
+    private val display = Media3VideoDimensions()
     private var mediaRequest: MediaRequest? = null
     private var subtitleCues: List<Map<String, Any?>> = emptyList()
     private var videoDecoder: String? = null
@@ -470,11 +467,9 @@ private class ExoPlayerSession(
     }
 
     private fun resetVideoSizeForNewMedia(expectedWidth: Int?, expectedHeight: Int?) {
-        val nextWidth = expectedWidth?.takeIf { it > 0 } ?: 0
-        val nextHeight = expectedHeight?.takeIf { it > 0 } ?: 0
-        width = nextWidth
-        height = nextHeight
-        rotationDegrees = 0
+        display.reset(expectedWidth, expectedHeight)
+        val nextWidth = display.width
+        val nextHeight = display.height
         if (nextWidth > 0 && nextHeight > 0) {
             sourceVideoWidth = nextWidth
             sourceVideoHeight = nextHeight
@@ -698,6 +693,12 @@ private class ExoPlayerSession(
     }
 
     override fun onVideoSizeChanged(videoSize: VideoSize) {
+        val textureWidth = videoSize.width
+        val textureHeight = videoSize.height
+        val valid = display.update(
+            textureWidth, textureHeight, videoSize.unappliedRotationDegrees, videoSize.pixelWidthHeightRatio,
+        )
+        if (!valid) return
         val sourceFormat = player.videoFormat
         val nextSourceWidth = sourceFormat?.width?.takeIf { it > 0 }
             ?: sourceVideoWidth.takeIf { it > 0 }
@@ -709,20 +710,6 @@ private class ExoPlayerSession(
             sourceVideoWidth = nextSourceWidth
             sourceVideoHeight = nextSourceHeight
             applySuperResolutionEffect()
-        }
-        val textureWidth = videoSize.width.coerceAtLeast(1)
-        val textureHeight = videoSize.height.coerceAtLeast(1)
-        rotationDegrees = videoSize.unappliedRotationDegrees
-        if (rotationDegrees % 180 == 0) {
-            width = (videoSize.width * videoSize.pixelWidthHeightRatio)
-                .roundToInt()
-                .coerceAtLeast(1)
-            height = videoSize.height.coerceAtLeast(1)
-        } else {
-            width = videoSize.height.coerceAtLeast(1)
-            height = (videoSize.width * videoSize.pixelWidthHeightRatio)
-                .roundToInt()
-                .coerceAtLeast(1)
         }
         if (surfaceProducer.width != textureWidth ||
             surfaceProducer.height != textureHeight
@@ -1017,7 +1004,9 @@ private class ExoPlayerSession(
                 runCatching {
                     captureExecutor.execute {
                         runCatching {
-                            transformCapturedFrame(bitmap, width, height, rotationDegrees, flipX, flipY)
+                            transformCapturedFrame(
+                                bitmap, display.width, display.height, display.rotationDegrees, flipX, flipY,
+                            )
                         }.onSuccess { bytes ->
                             mainHandler.post {
                                 if (disposed.get()) {
@@ -1051,8 +1040,8 @@ private class ExoPlayerSession(
         onSuccess: (ByteArray) -> Unit,
         onError: (String) -> Unit,
     ) {
-        val displayWidth = width
-        val displayHeight = height
+        val displayWidth = display.width
+        val displayHeight = display.height
         runCatching {
             captureExecutor.execute {
                 val outcome = runCatching {
@@ -1193,8 +1182,8 @@ private class ExoPlayerSession(
                 "positionMs" to player.currentPosition.coerceAtLeast(0L),
                 "bufferedMs" to player.bufferedPosition.coerceAtLeast(0L),
                 "durationMs" to duration(),
-                "width" to width,
-                "height" to height,
+                "width" to display.width,
+                "height" to display.height,
                 "speed" to player.playbackParameters.speed.toDouble(),
                 "volume" to player.volume.toDouble(),
                 "tracks" to subtitleAwareTracks(),

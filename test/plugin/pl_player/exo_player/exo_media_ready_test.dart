@@ -1,5 +1,8 @@
 import 'package:PiliPlus/plugin/pl_player/exo_player/exo_player_controller.dart';
+import 'package:PiliPlus/plugin/pl_player/exo_player/exo_player_view.dart';
+import 'package:PiliPlus/plugin/pl_player/models/video_fit_type.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -67,6 +70,84 @@ void main() {
     },
     timeout: const Timeout(Duration(seconds: 30)),
   );
+
+  testWidgets('buffering preserves the rendered texture until a new open', (
+    tester,
+  ) async {
+    final player = await ExoPlayerController.create();
+    addTearDown(player.dispose);
+    await player.open(videoUrl: 'https://example.com/a.mp4', headers: {});
+    await tester.pumpWidget(
+      ExoPlayerView(
+        controller: player,
+        fit: VideoFitType.contain,
+        flipX: false,
+        flipY: false,
+      ),
+    );
+    final texture = find.byType(Texture);
+    final element = tester.element(texture);
+
+    Future<void> check(Map<String, Object?> event, Size size) async {
+      await emit(player, event);
+      await tester.pump();
+      expect(tester.element(texture), same(element));
+      expect(tester.widget<Texture>(texture).textureId, player.textureId);
+      expect(tester.getSize(texture), size);
+    }
+
+    const fallback = Size(16, 9);
+    const landscape = Size(1440, 1080);
+    await check({'generation': 1, 'width': 0, 'height': 0}, fallback);
+    await check({
+      'generation': 1,
+      'width': 1440,
+      'height': 1080,
+      'ready': true,
+      'playing': true,
+      'playWhenReady': true,
+      'firstVideoFrameRendered': true,
+      'positionMs': 42000,
+    }, landscape);
+    for (var i = 0; i < 2; i++) {
+      // An invalid native size callback produces no resize event.
+      await check({
+        'generation': 1,
+        'ready': false,
+        'playing': false,
+        'buffering': true,
+      }, landscape);
+      await check({
+        'generation': 1,
+        'type': 'progress',
+        'positionMs': 42000,
+      }, landscape);
+      expect(player.isCurrentMediaReady, isFalse);
+      expect(player.state.firstVideoFrameRendered, isTrue);
+      expect(player.playWhenReady, isTrue);
+      expect(player.state.position, const Duration(seconds: 42));
+      await check({
+        'generation': 1,
+        'ready': true,
+        'playing': true,
+        'buffering': false,
+      }, landscape);
+    }
+
+    await player.open(videoUrl: 'https://example.com/b.mp4', headers: {});
+    await check({
+      'generation': 2,
+      'width': 0,
+      'height': 0,
+      'firstVideoFrameRendered': false,
+    }, fallback);
+    expect(player.state.firstVideoFrameRendered, isFalse);
+    await check({
+      'generation': 2,
+      'width': 1080,
+      'height': 1920,
+    }, const Size(1080, 1920));
+  });
 
   test('buffering suspends readiness until a ready state resumes', () async {
     final player = await ExoPlayerController.create();
