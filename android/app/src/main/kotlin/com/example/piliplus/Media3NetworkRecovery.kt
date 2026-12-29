@@ -88,11 +88,14 @@ internal class Media3NetworkRecovery(
         load = null
     }
 
-    fun seek() {
-        if (requiresReplacement) return
+    fun seek(networkFailure: Boolean = false): Boolean {
+        // While the invalid load is being handled, keep its required refresh in control.
+        if (requiresReplacement && !terminal) return false
+        val shouldReopen = terminal || networkFailure
         invalidate()
         terminal = false
         policy.reset()
+        return shouldReopen
     }
 
     fun playbackStateChanged(state: Int) {
@@ -103,12 +106,13 @@ internal class Media3NetworkRecovery(
 
     fun handover(idle: Boolean, boundaryNs: Long = Long.MAX_VALUE) {
         val active = load ?: return
-        if (active.invalidated || !idle && active.createdNs >= boundaryNs) return
+        val invalidated = active.invalidated
+        if ((invalidated && !terminal) || (!idle && active.createdNs >= boundaryNs)) return
         invalidate()
         if (terminal) policy.reset()
         terminal = false
         policy.reconnected(now())
-        if (live || idle) reopen(urls) else active.reconnect(serial, boundaryNs)
+        if (live || idle || invalidated) reopen(urls) else active.reconnect(serial, boundaryNs)
     }
 
     fun resumeFailed(request: Load, epoch: Long) {

@@ -794,11 +794,8 @@ private class ExoPlayerSession(
     }
 
     fun seekTo(positionMs: Long) {
-        val network = recovery
-        val recoverIdle = network != null && !network.requiresReplacement &&
-            (network.terminal || player.playerError?.isNetworkFailure() == true)
         updateReplayPosition()
-        network?.seek()
+        val recoverIdle = recovery?.seek(networkFailure = player.playerError?.isNetworkFailure() == true) == true
         player.seekTo(positionMs)
         if (recoverIdle) {
             prepareMedia(positionMs, player.playWhenReady)
